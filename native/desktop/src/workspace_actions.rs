@@ -79,12 +79,24 @@ fn quick_entries(windows: &[Desk]) -> Result<Vec<(String, Target)>, String> {
 
     let mut opened = HashSet::new();
     let mut entries = Vec::new();
-    for tab in windows.iter().flat_map(|desk| &desk.tabs) {
-        opened.insert(tab.profile_id.as_str());
-        let label = profiles
-            .get(tab.profile_id.as_str())
-            .map_or(tab.label.as_str(), |(_, label)| label);
-        entries.push((format!("{label} · 탭 {}", tab.id), Target::Tab(tab.id)));
+    for (index, window) in windows.iter().enumerate() {
+        let location = if windows.len() == 1 {
+            "열린 탭".to_owned()
+        } else {
+            format!("창 {}", index + 1)
+        };
+        for tab in &window.tabs {
+            opened.insert(tab.profile_id.as_str());
+            let title = tab.title(&window.tabs);
+            let address = profiles
+                .get(tab.profile_id.as_str())
+                .and_then(|(name, label)| label.strip_prefix(*name))
+                .unwrap_or("");
+            entries.push((
+                format!("{title}{address} · {location}"),
+                Target::Tab(tab.id),
+            ));
+        }
     }
     let mut unopened: Vec<_> = profiles
         .iter()

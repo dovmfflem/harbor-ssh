@@ -1065,6 +1065,19 @@ pub(crate) fn terminal_follow(hwnd: HWND, change: Option<bool>) -> (bool, Option
     })
 }
 
+fn pane_deployment(hwnd: HWND) -> Option<workspace::UploadSession> {
+    with_state(hwnd, |cell| {
+        let borrow = cell.borrow();
+        let pane = borrow.as_ref().filter(|state| state.ready)?;
+        let (service, runtime) = pane.connection.as_ref()?.services()?;
+        Some(workspace::UploadSession {
+            service,
+            runtime,
+            reported_directory: pane.directory.clone(),
+        })
+    })
+}
+
 pub(crate) fn terminal_activity(hwnd: HWND) -> u64 {
     with_state(hwnd, |state| {
         state

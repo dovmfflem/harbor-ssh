@@ -1189,6 +1189,14 @@ pub fn is_expanded(owner: HWND) -> bool {
     for_owner(owner).is_some_and(|p| p.expanded.get())
 }
 
+pub(crate) unsafe fn refresh_after_deployment(owner: HWND, directory: &str) {
+    if let Some(panel) = for_owner(owner) {
+        if !panel.pending.get() && current_path(&panel).as_deref() == Some(directory) {
+            start_list(&panel, directory.to_owned());
+        }
+    }
+}
+
 pub unsafe fn metrics_label(owner: HWND) -> Option<String> {
     for_owner(owner).map(|p| text_of(p.hwnd, ID_METRICS))
 }

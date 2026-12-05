@@ -26,6 +26,8 @@ mod workspace_actions;
 mod workspace_broadcast;
 #[path = "workspace_chrome.rs"]
 mod workspace_chrome;
+#[path = "workspace_deploy.rs"]
+mod workspace_deploy;
 #[path = "workspace_dialog.rs"]
 mod workspace_dialog;
 #[path = "workspace_drag.rs"]
@@ -40,6 +42,7 @@ mod workspace_presets;
 mod workspace_recent;
 
 use workspace_chrome::*;
+pub(crate) use workspace_deploy::UploadSession;
 use workspace_dialog::Kind;
 use workspace_geometry::{client_panes, restore_bounds, window_bounds, TOP_HEIGHT};
 use workspace_model::{Bounds, Layout, Mode, TabId};
@@ -149,6 +152,21 @@ struct Tab {
     hwnd: HWND,
     profile_id: String,
     label: String,
+}
+
+impl Tab {
+    fn title(&self, tabs: &[Self]) -> String {
+        let mut duplicates = tabs
+            .iter()
+            .filter(|tab| tab.id != self.id && tab.label == self.label)
+            .peekable();
+        if duplicates.peek().is_none() {
+            return self.label.clone();
+        }
+        // Keep the display order for duplicates stable when the user reorders the tabs.
+        let number = 1 + duplicates.filter(|tab| tab.id < self.id).count();
+        format!("{} · {number}", self.label)
+    }
 }
 
 #[derive(Clone)]
@@ -311,15 +329,27 @@ unsafe fn open_recent(hwnd: HWND, id: String, preset: bool) {
 
 pub unsafe fn broadcast_targets(pane: HWND) -> Option<Vec<HWND>> {
     let current = desk(GetAncestor(pane, GA_ROOT))?;
-    let mode = current.broadcast?;
-    current.tabs.iter().any(|tab| tab.hwnd == pane).then(|| {
-        current
-            .tabs
-            .into_iter()
-            .filter(|tab| !mode.excluded.contains(&tab.id) && crate::pane_is_connected(tab.hwnd))
+    (current.broadcast.is_some() && current.tabs.iter().any(|tab| tab.hwnd == pane)).then(|| {
+        workspace_broadcast::included(&current)
+            .filter(|tab| crate::pane_is_connected(tab.hwnd))
             .map(|tab| tab.hwnd)
             .collect()
     })
+}
+
+unsafe fn deploy_button(current: &Desk, chrome: Chrome) {
+    let reviewing = workspace_deploy::has_window(current.hwnd);
+    let available = reviewing
+        || workspace_broadcast::included(current).any(|tab| crate::pane_is_connected(tab.hwnd));
+    chrome.deployment(current.broadcast.is_some(), available, reviewing);
+}
+
+unsafe fn refresh_deploy_button(hwnd: HWND) {
+    if let Some(current) = desk(hwnd) {
+        if let Some(chrome) = current.chrome {
+            deploy_button(&current, chrome);
+        }
+    }
 }
 
 fn remember_sidebar(hwnd: HWND) {
@@ -442,7 +472,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
         let titles: Vec<_> = current
             .tabs
             .iter()
-            .map(|tab| format!("{} · {}", tab.label, tab.id))
+            .map(|tab| tab.title(&current.tabs))
             .collect();
         chrome.set_tabs(&titles, active_index);
     } else {
@@ -450,6 +480,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     }
     chrome.availability(current.active_id().is_some());
     chrome.broadcast(!current.tabs.is_empty(), current.broadcast.is_some());
+    deploy_button(&current, chrome);
     if IsIconic(hwnd) != 0 {
         return;
     }
@@ -464,7 +495,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
         && current.recent.is_some()
         && terminal_width - recent_width
             >= crate::services_ui::from_dip(hwnd, workspace_recent::MIN_TERMINAL_WIDTH);
-    chrome.layout(width);
+    chrome.layout(width, current.broadcast.is_some());
     if let Some(recent) = current.recent.filter(|_| !recent_left && !recent_right) {
         ShowWindow(recent.panel, SW_HIDE);
     }
@@ -1243,6 +1274,11 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
                 {
                     update_status(&current, chrome);
                 }
+                if current.broadcast.is_some() {
+                    if let Some(chrome) = current.chrome {
+                        deploy_button(&current, chrome);
+                    }
+                }
             }
             Ok(())
         }
@@ -1372,6 +1408,7 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             workspace_broadcast::toggle(hwnd);
             Ok(())
         }
+        CMD_DEPLOY => workspace_deploy::show(hwnd).map(|()| refresh_deploy_button(hwnd)),
         workspace_broadcast::EXCLUDE if code == BN_CLICKED as u16 => {
             workspace_broadcast::checkbox(hwnd, child);
             Ok(())
@@ -1478,6 +1515,7 @@ unsafe extern "system" fn wndproc(
         WM_DESTROY => {
             workspace_drag::cancel(hwnd);
             workspace_dialog::close(hwnd);
+            workspace_deploy::close(hwnd);
             workspace_actions::discard(hwnd);
         }
         WM_NCDESTROY => {
@@ -1575,6 +1613,7 @@ pub unsafe fn run(preset: Option<&str>) -> Result<(), String> {
             return Ok(());
         }
         if workspace_dialog::translate(&msg)
+            || workspace_deploy::translate(&msg)
             || workspace_drag::translate(&msg)
             || shortcuts(&msg)
             || crate::library_ui::translate(&msg)
@@ -1585,5 +1624,34 @@ pub unsafe fn run(preset: Option<&str>) -> Result<(), String> {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+}
+
+#[cfg(test)]
+mod tab_title_tests {
+    use super::*;
+
+    #[test]
+    fn tab_numbers_only_distinguish_open_titles() {
+        let tab = |id, label: &str| Tab {
+            id,
+            hwnd: null_mut(),
+            profile_id: id.to_string(),
+            label: label.into(),
+        };
+        let first = tab(17, "server");
+        let second = tab(63, "server");
+        let other = tab(29, "backup");
+        assert_eq!(first.title(std::slice::from_ref(&first)), "server");
+        assert_eq!(second.title(std::slice::from_ref(&second)), "server");
+        let mut tabs = vec![first, other, second];
+        assert_eq!(tabs[0].title(&tabs), "server · 1");
+        assert_eq!(tabs[1].title(&tabs), "backup");
+        assert_eq!(tabs[2].title(&tabs), "server · 2");
+        tabs.swap(0, 2);
+        assert_eq!(tabs[0].title(&tabs), "server · 2");
+        assert_eq!(tabs[2].title(&tabs), "server · 1");
+        tabs.pop();
+        assert_eq!(tabs[0].title(&tabs), "server");
     }
 }

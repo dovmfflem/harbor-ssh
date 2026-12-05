@@ -102,8 +102,8 @@ struct EmptyDialog {
     title: u16,
 }
 
-pub(crate) unsafe fn modal(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: isize) -> isize {
-    let template = EmptyDialog {
+fn empty_dialog(w: i16, h: i16) -> EmptyDialog {
+    EmptyDialog {
         header: DLGTEMPLATE {
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER as u32 | DS_MODALFRAME as u32,
             dwExtendedStyle: WS_EX_CONTROLPARENT,
@@ -116,8 +116,23 @@ pub(crate) unsafe fn modal(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: is
         menu: 0,
         class: 0,
         title: 0,
-    };
+    }
+}
+
+pub(crate) unsafe fn modal(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: isize) -> isize {
+    let template = empty_dialog(w, h);
     DialogBoxIndirectParamW(
+        GetModuleHandleW(ptr::null()),
+        ptr::addr_of!(template.header),
+        owner,
+        proc,
+        param,
+    )
+}
+
+pub(crate) unsafe fn modeless(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: isize) -> HWND {
+    let template = empty_dialog(w, h);
+    CreateDialogIndirectParamW(
         GetModuleHandleW(ptr::null()),
         ptr::addr_of!(template.header),
         owner,

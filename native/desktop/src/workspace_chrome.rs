@@ -28,19 +28,21 @@ pub const CMD_SIDE_SFTP: u16 = 4434;
 pub const CMD_TERMINAL_CONTRAST: u16 = 4435;
 pub const CMD_TERMINAL_COLORS: u16 = 4436;
 pub const CMD_SIDE_RECENT: u16 = 4437;
+pub const CMD_DEPLOY: u16 = 4438;
 pub const RAIL_WIDTH: i32 = 61;
 
 const IDC_TAB: usize = 5000;
 const SS_NOTIFY: u32 = 0x100;
 const SS_LEFTNOWORDWRAP: u32 = 0x0c;
 pub const STATUS_HEIGHT: i32 = 23;
-const LABELS: [(&str, u16); 10] = [
+const LABELS: [(&str, u16); 11] = [
     ("PowerShell", CMD_POWERSHELL),
     ("새 창", CMD_NEW),
     ("분할", CMD_LAYOUT),
     ("탭 이동", CMD_MOVE),
     ("다시 연결", CMD_RECONNECT),
     ("동시 명령", CMD_BROADCAST),
+    ("파일 배포…", CMD_DEPLOY),
     ("프리셋", CMD_PRESETS),
     ("탭 닫기", CMD_CLOSE_TAB),
     ("고대비", CMD_TERMINAL_CONTRAST),
@@ -203,12 +205,16 @@ impl Chrome {
         })
     }
 
-    pub unsafe fn layout(self, width: i32) {
-        let available = (width - 8 - 4 * (LABELS.len() as i32 - 1)).max(0);
+    pub unsafe fn layout(self, width: i32, broadcast: bool) {
+        let visible = LABELS.len() as i32 - i32::from(!broadcast);
+        let available = (width - 8 - 4 * (visible - 1)).max(0);
         let fixed = 102;
-        let width_per_button = (available - fixed).max(0) / (LABELS.len() as i32 - 1);
+        let width_per_button = (available - fixed).max(0) / (visible - 1);
         let mut x = 4;
         for (index, button) in self.buttons.into_iter().enumerate() {
+            if LABELS[index].1 == CMD_DEPLOY && !broadcast {
+                continue;
+            }
             let button_width = if LABELS[index].1 == CMD_POWERSHELL {
                 fixed
             } else {
@@ -358,6 +364,18 @@ impl Chrome {
         EnableWindow(button, i32::from(available));
         SendMessageW(button, BM_SETCHECK, usize::from(active), 0);
         EnableWindow(self.button(CMD_LAYOUT), i32::from(!active));
+    }
+
+    pub unsafe fn deployment(self, visible: bool, available: bool, reviewing: bool) {
+        let button = self.button(CMD_DEPLOY);
+        ShowWindow(button, if visible { SW_SHOWNA } else { SW_HIDE });
+        EnableWindow(button, i32::from(visible && available));
+        let text = if reviewing {
+            w!("배포 상태")
+        } else {
+            w!("파일 배포…")
+        };
+        SetWindowTextW(button, text);
     }
 
     pub unsafe fn choose_layout(self, parent: HWND, active: Mode) -> Option<u16> {
