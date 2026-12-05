@@ -1,6 +1,6 @@
 [package]
 name = "harbor-desktop"
-version = "1.12.15"
+version = "1.12.17"
 edition = "2021"
 license = "MIT"
 
