@@ -24,7 +24,7 @@ const TIMER: usize = 1;
 enum Response {
     Found(Vec<PathBuf>),
     Preview(Result<Value, String>),
-    Applied(Result<(usize, usize), String>),
+    Applied(Result<(usize, usize, usize), String>),
 }
 struct Import<'a> {
     destinations: &'a [(String, String)],
@@ -37,7 +37,7 @@ struct Import<'a> {
     preview: RefCell<Option<Value>>,
     busy: Cell<bool>,
     applying: Cell<bool>,
-    result: Cell<Option<(usize, usize)>>,
+    result: Cell<Option<(usize, usize, usize)>>,
 }
 
 fn discover(roots: &Roots) -> Vec<PathBuf> {
@@ -83,7 +83,7 @@ impl Import<'_> {
             dlg,
             6120,
             "STATIC",
-            "MobaXterm 북마크 또는 WindTerm의 user.sessions 파일을 선택하세요.",
+            "Harbor SSH JSON, MobaXterm 북마크 또는 WindTerm의 user.sessions를 선택하세요.",
             0,
             [9, 9, 334, 16],
         );
@@ -190,28 +190,41 @@ impl Import<'_> {
         SendMessageW(GetDlgItem(dlg, LIST), LB_GETSELCOUNT, 0, 0).max(0) as usize
     }
     unsafe fn buttons(&self, dlg: HWND) {
-        let total = self
-            .preview
-            .borrow()
+        let preview = self.preview.borrow();
+        let total = preview
             .as_ref()
             .and_then(|v| v["rows"].as_array())
             .map_or(0, Vec::len);
+        let folder_only = total == 0
+            && preview
+                .as_ref()
+                .and_then(|v| v["archiveFolders"].as_array())
+                .is_some_and(|folders| !folders.is_empty());
         let count = self.count(dlg);
         EnableWindow(GetDlgItem(dlg, BROWSE), (!self.busy.get()) as i32);
         EnableWindow(
             GetDlgItem(dlg, SOURCE),
             (!self.busy.get() && !self.found.borrow().is_empty()) as i32,
         );
-        for id in [LIST, ALL, DEST] {
+        for id in [LIST, ALL] {
             EnableWindow(GetDlgItem(dlg, id), (!self.busy.get() && total > 0) as i32);
         }
+        EnableWindow(
+            GetDlgItem(dlg, DEST),
+            (!self.busy.get() && (total > 0 || folder_only)) as i32,
+        );
         EnableWindow(GetDlgItem(dlg, IDCANCEL), (!self.applying.get()) as i32);
         let apply = GetDlgItem(dlg, IDOK);
-        EnableWindow(apply, (!self.busy.get() && count > 0) as i32);
+        EnableWindow(
+            apply,
+            (!self.busy.get() && (count > 0 || folder_only)) as i32,
+        );
         set_text(
             apply,
             &if count > 0 {
                 format!("{count}개 가져오기")
+            } else if folder_only {
+                "폴더 가져오기".into()
             } else {
                 "가져오기".into()
             },
@@ -277,6 +290,9 @@ impl Import<'_> {
                             if invalid > 0 {
                                 caption.push_str(&format!(" (잘못된 유니코드 {invalid}개)"));
                             }
+                            if let Some(folders) = preview["archiveFolders"].as_array() {
+                                caption.push_str(&format!(" · 폴더 {}개", folders.len()));
+                            }
                             self.preview.replace(Some(preview));
                             let list = GetDlgItem(dlg, LIST);
                             SendMessageW(list, LB_SETCOUNT, total, 0);
@@ -312,9 +328,6 @@ impl Import<'_> {
             return;
         }
         let count = self.count(dlg);
-        if count == 0 {
-            return;
-        }
         let Some((dest, _)) =
             usize::try_from(SendMessageW(GetDlgItem(dlg, DEST), CB_GETCURSEL, 0, 0))
                 .ok()
@@ -323,26 +336,38 @@ impl Import<'_> {
             return;
         };
         let mut indices = vec![0i32; count];
-        let valid = SendMessageW(
-            GetDlgItem(dlg, LIST),
-            LB_GETSELITEMS,
-            count,
-            indices.as_mut_ptr() as isize,
-        );
-        if valid <= 0 {
-            return;
+        if count > 0 {
+            let valid = SendMessageW(
+                GetDlgItem(dlg, LIST),
+                LB_GETSELITEMS,
+                count,
+                indices.as_mut_ptr() as isize,
+            );
+            if valid <= 0 {
+                return;
+            }
+            indices.truncate(valid as usize);
         }
-        indices.truncate(valid as usize);
         let preview = self.preview.borrow();
-        let Some(source) = preview.as_ref().and_then(|v| v["rows"].as_array()) else {
+        let Some(parsed) = preview.as_ref() else {
+            return;
+        };
+        let Some(source) = parsed["rows"].as_array() else {
             return;
         };
         let rows: Vec<_> = indices
             .into_iter()
             .filter_map(|i| usize::try_from(i).ok().and_then(|i| source.get(i)).cloned())
             .collect();
+        let archive_folders = parsed["archiveFolders"].as_array().map(|folders| {
+            if rows.len() == source.len() {
+                folders.clone()
+            } else {
+                Vec::new()
+            }
+        });
         drop(preview);
-        if rows.is_empty() {
+        if rows.is_empty() && archive_folders.as_ref().is_none_or(Vec::is_empty) {
             return;
         }
         let store = self.store.clone();
@@ -351,17 +376,20 @@ impl Import<'_> {
         self.applying.set(true);
         self.busy.set(true);
         self.buttons(dlg);
-        set_text(GetDlgItem(dlg, STATUS), "선택한 세션을 저장하고 있습니다…");
+        set_text(GetDlgItem(dlg, STATUS), "가져온 항목을 저장하고 있습니다…");
         std::thread::spawn(move || {
-            let result = store
-                .import_profiles(&rows, &dest)
-                .map(|v| {
+            let result = if let Some(folders) = archive_folders {
+                store.import_archive(&rows, &folders, &dest)
+            } else {
+                store.import_profiles(&rows, &dest).map(|v| {
                     (
                         v["added"].as_u64().unwrap_or(0) as usize,
                         v["duplicates"].as_u64().unwrap_or(0) as usize,
+                        0,
                     )
                 })
-                .map_err(|e| format!("세션을 저장할 수 없습니다. {e}"));
+            }
+            .map_err(|e| format!("가져온 항목을 저장할 수 없습니다. {e}"));
             let _ = tx.send(Response::Applied(result));
         });
     }
@@ -500,7 +528,7 @@ pub(super) unsafe fn show(
     destinations: &[(String, String)],
     current: &str,
     roots: &Roots,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, usize)> {
     let (tx, rx) = mpsc::channel();
     let state = Import {
         destinations,

@@ -64,6 +64,7 @@ const TAILSCALE_REFRESH: i32 = 4525;
 const GROUP_SELECTED: i32 = 4526;
 const PING_ALL: i32 = 4527;
 const PING_SELECTED: i32 = 4528;
+const EXPORT: i32 = 4529;
 const TAILSCALE_LABEL: windows_sys::core::PCWSTR = windows_sys::core::w!("Tailscale 가져오기");
 const RECENT_SCOPE: &str = "@recent";
 const PAD: i32 = 22;
@@ -976,7 +977,7 @@ impl Panel {
                 }
             }
             IMPORT => {
-                if let Some((added, duplicates)) = import::show(
+                if let Some((added, duplicates, folders)) = import::show(
                     owner,
                     self.store.clone(),
                     &model.choices(None),
@@ -986,10 +987,30 @@ impl Panel {
                     self.scope.replace("*".into());
                     win::set_text(self.ctl(SEARCH), "");
                     self.after_write(None);
-                    self.status(&format!(
-                        "{added}개 가져옴 · 기존 또는 중복 세션 {duplicates}개 건너뜀"
-                    ));
+                    let mut status = format!("세션 {added}개 가져옴 · 중복 {duplicates}개 건너뜀");
+                    if folders > 0 {
+                        status.push_str(&format!(" · 폴더 {folders}개 추가"));
+                    }
+                    self.status(&status);
                 }
+            }
+            EXPORT => {
+                let result = win::pick_session_export(owner).and_then(|path| {
+                    path.map(|path| {
+                        self.store
+                            .export_sessions(&path)
+                            .map_err(|e| format!("세션 파일을 저장할 수 없습니다. {e}"))
+                    })
+                    .transpose()
+                });
+                let message = match result {
+                    Ok(Some((sessions, folders))) => format!(
+                        "세션 {sessions}개와 폴더 {folders}개를 저장했습니다.\n저장된 비밀번호와 개인 키 파일은 백업에 포함되지 않습니다."
+                    ),
+                    Ok(None) => return,
+                    Err(e) => e,
+                };
+                crate::message_dialog::notice(owner, "세션 내보내기", &message);
             }
             TAILSCALE_IMPORT | TAILSCALE_REFRESH => {
                 if let Some(folder) =
@@ -1039,6 +1060,7 @@ impl Panel {
             add(NEW, "새 세션…");
             add(FOLDER_NEW, "새 폴더…");
             add(IMPORT, "세션 가져오기…");
+            add(EXPORT, "세션 내보내기…");
             if self.model().folder(&self.destination()).is_some() {
                 separator();
                 add(FOLDER_EDIT, "폴더 편집");

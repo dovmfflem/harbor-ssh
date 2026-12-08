@@ -2,7 +2,7 @@
 
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, Ipv4Addr},
 };
@@ -314,8 +314,19 @@ impl HarborStore {
     }
 
     pub fn import_profiles(&self, rows: &[Value], parent: &str) -> io::Result<Value> {
-        let (_, added, duplicates) = self.import_rows(rows, parent, false)?;
+        let (_, added, duplicates, _) = self.import_rows(rows, parent, false, None)?;
         Ok(json!({ "added": added, "duplicates": duplicates }))
+    }
+
+    pub fn import_archive(
+        &self,
+        rows: &[Value],
+        folders: &[Value],
+        parent: &str,
+    ) -> io::Result<(usize, usize, usize)> {
+        let (_, added, duplicates, folders_added) =
+            self.import_rows(rows, parent, false, Some(folders))?;
+        Ok((added, duplicates, folders_added))
     }
 
     pub fn import_tailscale_peers(
@@ -337,7 +348,8 @@ impl HarborStore {
                 json!({"group": [], "name": name, "host": ip, "port": 22, "user": "", "keyFile": ""})
             })
             .collect::<Vec<_>>();
-        self.import_rows(&rows, "", true)
+        let (folder, added, duplicates, _) = self.import_rows(&rows, "", true, None)?;
+        Ok((folder, added, duplicates))
     }
 
     fn import_rows(
@@ -345,7 +357,8 @@ impl HarborStore {
         rows: &[Value],
         parent: &str,
         tailscale: bool,
-    ) -> io::Result<(String, usize, usize)> {
+        archive_folders: Option<&[Value]>,
+    ) -> io::Result<(String, usize, usize, usize)> {
         // Validate rows schema fully before commit.
         struct Row {
             group: Vec<String>,
@@ -354,23 +367,33 @@ impl HarborStore {
             port: u16,
             user: String,
             key_file: String,
+            monitor: Option<bool>,
+            forwards: Vec<crate::LocalForward>,
         }
+        let group_path = |value: &Value| -> io::Result<Vec<String>> {
+            value
+                .as_array()
+                .ok_or_else(|| invalid("invalid import folder path"))?
+                .iter()
+                .map(|part| {
+                    part.as_str()
+                        .filter(|name| !name.contains('\0'))
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("invalid import folder name"))
+                })
+                .collect()
+        };
+        let archive_paths = archive_folders
+            .unwrap_or_default()
+            .iter()
+            .map(group_path)
+            .collect::<io::Result<Vec<_>>>()?;
         let mut parsed: Vec<Row> = Vec::with_capacity(rows.len());
         for row in rows {
             if !row.is_object() {
                 return Err(invalid("invalid import row"));
             }
-            let group_v = row
-                .get("group")
-                .ok_or_else(|| invalid("invalid import row"))?;
-            let group_arr = group_v
-                .as_array()
-                .ok_or_else(|| invalid("invalid import row"))?;
-            let mut group = Vec::with_capacity(group_arr.len());
-            for g in group_arr {
-                let s = g.as_str().ok_or_else(|| invalid("invalid import row"))?;
-                group.push(s.to_string());
-            }
+            let group = group_path(&row["group"])?;
             let name = as_str(row, "name")
                 .ok_or_else(|| invalid("invalid import row"))?
                 .to_string();
@@ -387,6 +410,14 @@ impl HarborStore {
             let key_file = as_str(row, "keyFile")
                 .ok_or_else(|| invalid("invalid import row"))?
                 .to_string();
+            let (monitor, forwards) = if archive_folders.is_some() {
+                (
+                    row["monitor"].as_bool(),
+                    crate::local_forwards(row.get("localForwards"))?,
+                )
+            } else {
+                (None, Vec::new())
+            };
             parsed.push(Row {
                 group,
                 name,
@@ -394,6 +425,8 @@ impl HarborStore {
                 port,
                 user,
                 key_file,
+                monitor,
+                forwards,
             });
         }
 
@@ -447,13 +480,7 @@ impl HarborStore {
                 (parent.to_owned(), false)
             };
 
-            // Pre-generate all ids we might need so validation errors can't leave partial state.
-            // We'll allocate ids lazily via new_id() but only after validation of structure done.
-            // Since new_id can fail, generate in advance conservatively: folders up to sum groups + rows.
-            // Build planned folder creation list first, then ids.
-            // Map folder key -> id from existing folders.
-            let mut by_folder: std::collections::HashMap<(String, String), String> =
-                std::collections::HashMap::new();
+            let mut by_folder = HashMap::new();
             {
                 let folders = folders_array(data).unwrap();
                 for f in folders {
@@ -465,15 +492,10 @@ impl HarborStore {
                 }
             }
 
-            // Plan: for each row's group chain, find or create folder ids.
-            struct Plan {
-                folder_id: String,
-            }
             let mut created_folders: Vec<(String, String, String)> = Vec::new(); // (id, parentId, name)
-            let mut plans: Vec<Plan> = Vec::with_capacity(parsed.len());
-            for row in &parsed {
+            let mut plan_folder = |group: &[String]| -> io::Result<String> {
                 let mut folder_id = parent.clone();
-                for name in &row.group {
+                for name in group {
                     let key = (folder_id.clone(), name.to_lowercase());
                     if let Some(existing) = by_folder.get(&key) {
                         folder_id = existing.clone();
@@ -484,8 +506,15 @@ impl HarborStore {
                         folder_id = id;
                     }
                 }
-                plans.push(Plan { folder_id });
+                Ok(folder_id)
+            };
+            for group in &archive_paths {
+                plan_folder(group)?;
             }
+            let plans = parsed
+                .iter()
+                .map(|row| plan_folder(&row.group))
+                .collect::<io::Result<Vec<_>>>()?;
 
             if tailscale {
                 let names = parsed
@@ -536,7 +565,7 @@ impl HarborStore {
                         user
                     )
                 };
-            let mut existing: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut existing = HashMap::<String, usize>::new();
             for s in sessions_array(data).unwrap() {
                 let fid = as_str(s, "folderId").unwrap_or("");
                 let name = as_str(s, "name").unwrap_or("");
@@ -547,28 +576,34 @@ impl HarborStore {
                     _ => 0,
                 };
                 let user = as_str(s, "user").unwrap_or("");
-                existing.insert(identity(fid, name, host, port, user));
+                *existing
+                    .entry(identity(fid, name, host, port, user))
+                    .or_default() += 1;
             }
 
             // Generate new session ids for non-duplicates.
             let mut new_sessions: Vec<(usize, Value)> = Vec::new();
             let mut added: usize = 0;
-            let mut seen_in_batch: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
             for (i, row) in parsed.iter().enumerate() {
-                let fid = &plans[i].folder_id;
+                let fid = &plans[i];
                 let key = identity(fid, &row.name, &row.host, row.port, &row.user);
-                if existing.contains(&key) || seen_in_batch.contains(&key) {
+                let count = existing.entry(key).or_default();
+                if *count > 0 {
+                    if archive_folders.is_some() {
+                        *count -= 1;
+                    }
                     continue;
                 }
-                seen_in_batch.insert(key.clone());
+                if archive_folders.is_none() {
+                    *count = 1;
+                }
                 let id = new_id()?;
                 let auth = if row.key_file.is_empty() {
                     "password"
                 } else {
                     "key"
                 };
-                let p = json!({
+                let mut p = json!({
                     "folderId": fid,
                     "id": id,
                     "name": row.name,
@@ -579,6 +614,16 @@ impl HarborStore {
                     "keyFile": row.key_file,
                     "secret": Value::Null,
                 });
+                if let Some(monitor) = row.monitor {
+                    p["monitor"] = json!(monitor);
+                }
+                if !row.forwards.is_empty() {
+                    p["localForwards"] = json!(row
+                        .forwards
+                        .iter()
+                        .map(crate::LocalForward::to_value)
+                        .collect::<Vec<_>>());
+                }
                 new_sessions.push((i, p));
                 added += 1;
             }
@@ -604,7 +649,7 @@ impl HarborStore {
             }
 
             let duplicates = rows.len() - added;
-            Ok((parent, added, duplicates))
+            Ok((parent, added, duplicates, created_folders.len()))
         })
     }
 

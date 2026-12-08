@@ -145,7 +145,7 @@ pub(super) unsafe fn pick(owner: HWND, key_file: bool) -> Option<PathBuf> {
     let filter = if key_file {
         "개인 키 파일\0*.*\0"
     } else {
-        "MobaXterm · WindTerm\0*.mxtsessions;*.moba;*.ini;*.sessions;*.json\0모든 파일\0*.*\0"
+        "Harbor SSH · MobaXterm · WindTerm\0*.json;*.mxtsessions;*.moba;*.ini;*.sessions\0모든 파일\0*.*\0"
     };
     let title = if key_file {
         "개인 키 파일 선택"
@@ -153,6 +153,45 @@ pub(super) unsafe fn pick(owner: HWND, key_file: bool) -> Option<PathBuf> {
         "세션 파일 선택"
     };
     pick_file(owner, title, filter)
+}
+
+pub(super) unsafe fn pick_session_export(owner: HWND) -> Result<Option<PathBuf>, String> {
+    let mut path = vec![0u16; 32768];
+    let suggested = wide("Harbor-SSH-sessions.json");
+    path[..suggested.len()].copy_from_slice(&suggested);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        lpstrFilter: windows_sys::core::w!("Harbor SSH 세션 백업 (*.json)\0*.json\0"),
+        nFilterIndex: 1,
+        lpstrTitle: windows_sys::core::w!("세션 내보내기"),
+        lpstrDefExt: windows_sys::core::w!("json"),
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT,
+        ..Default::default()
+    };
+    if GetSaveFileNameW(&mut dialog) == 0 {
+        let error = CommDlgExtendedError();
+        return if error == 0 {
+            Ok(None)
+        } else {
+            Err(format!("저장 창을 열 수 없습니다. Windows 오류 {error}"))
+        };
+    }
+    let len = path
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(path.len());
+    let path = PathBuf::from(OsString::from_wide(&path[..len]));
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("백업 파일 이름은 .json으로 끝나야 합니다.".into());
+    }
+    Ok(Some(path))
 }
 
 pub(crate) unsafe fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<PathBuf> {
