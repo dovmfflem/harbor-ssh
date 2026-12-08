@@ -674,6 +674,13 @@ unsafe fn refresh_dest(p: &Panel) {
     set_text(p.hwnd, ID_DEST, &format!("저장: {}", d.display()));
 }
 
+pub(super) unsafe fn refresh_download_folders() {
+    let panels = PANELS.with(|all| all.borrow().values().cloned().collect::<Vec<_>>());
+    for panel in panels {
+        refresh_dest(&panel);
+    }
+}
+
 unsafe fn download_entry(p: &Panel, entry: harbor_ssh_transport::RemoteEntry, folder: PathBuf) {
     choose_download(
         p,
@@ -720,6 +727,10 @@ unsafe fn choose_download(p: &Panel, mut request: DownloadRequest) {
             .borrow()
             .reserved_download(&request.folder, &request.name);
         if existing.is_none() && !reserved {
+            break;
+        }
+        if crate::services_preferences::settings(|value| value.auto_number_downloads) {
+            target = DownloadTarget::AutoNumber(request.name.clone());
             break;
         }
         let can_overwrite = request.file
@@ -822,10 +833,7 @@ unsafe fn command(p: &Panel, id: i32, code: u32) {
             let previous = p.dest.borrow().clone();
             if let Some(f) = pick_folder_at(GetAncestor(hwnd, GA_ROOT), Some(&previous)) {
                 match save_download_folder(&f) {
-                    Ok(()) => {
-                        *p.dest.borrow_mut() = f.clone();
-                        set_text(hwnd, ID_DEST, &format!("저장: {}", f.display()));
-                    }
+                    Ok(()) => refresh_download_folders(),
                     Err(e) => set_status(p, &format!("저장 위치 오류: {}", e)),
                 }
             }

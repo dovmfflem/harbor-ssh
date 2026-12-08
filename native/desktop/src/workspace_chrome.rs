@@ -16,37 +16,31 @@ use super::{
 pub const CMD_NEW: u16 = 4402;
 pub const CMD_LAYOUT: u16 = 4403;
 pub const CMD_MOVE: u16 = 4404;
-pub const CMD_RECONNECT: u16 = 4405;
 pub const CMD_SERVICES: u16 = 4406;
 pub const CMD_BROADCAST: u16 = 4407;
 pub const CMD_PRESETS: u16 = 4408;
 pub const CMD_CLOSE_TAB: u16 = 4409;
 pub const CMD_LOCAL: u16 = 4431;
-pub const CMD_POWERSHELL: u16 = 4432;
 pub const CMD_SIDE_SESSIONS: u16 = 4433;
 pub const CMD_SIDE_SFTP: u16 = 4434;
-pub const CMD_TERMINAL_CONTRAST: u16 = 4435;
-pub const CMD_TERMINAL_COLORS: u16 = 4436;
 pub const CMD_SIDE_RECENT: u16 = 4437;
 pub const CMD_DEPLOY: u16 = 4438;
+pub const CMD_SETTINGS: u16 = 4440;
 pub const RAIL_WIDTH: i32 = 61;
 
 const IDC_TAB: usize = 5000;
 const SS_NOTIFY: u32 = 0x100;
 const SS_LEFTNOWORDWRAP: u32 = 0x0c;
 pub const STATUS_HEIGHT: i32 = 23;
-const LABELS: [(&str, u16); 11] = [
-    ("PowerShell", CMD_POWERSHELL),
-    ("새 창", CMD_NEW),
-    ("분할", CMD_LAYOUT),
-    ("탭 이동", CMD_MOVE),
-    ("다시 연결", CMD_RECONNECT),
-    ("동시 명령", CMD_BROADCAST),
-    ("파일 배포…", CMD_DEPLOY),
-    ("프리셋", CMD_PRESETS),
-    ("탭 닫기", CMD_CLOSE_TAB),
-    ("고대비", CMD_TERMINAL_CONTRAST),
-    ("색상 설정", CMD_TERMINAL_COLORS),
+const LABELS: [(&str, u16, i32); 8] = [
+    ("새 창", CMD_NEW, 45),
+    ("분할", CMD_LAYOUT, 37),
+    ("탭 이동", CMD_MOVE, 51),
+    ("동시 명령", CMD_BROADCAST, 57),
+    ("파일 배포…", CMD_DEPLOY, 65),
+    ("프리셋", CMD_PRESETS, 47),
+    ("탭 닫기", CMD_CLOSE_TAB, 51),
+    ("설정", CMD_SETTINGS, 44),
 ];
 
 #[derive(Clone, Copy)]
@@ -76,10 +70,8 @@ impl Chrome {
         let instance = GetModuleHandleW(null());
         let font = crate::fonts::ui_font();
         let mut buttons = [null_mut(); LABELS.len()];
-        for (slot, (label, id)) in buttons.iter_mut().zip(LABELS) {
-            let style = if matches!(id, CMD_POWERSHELL | CMD_TERMINAL_CONTRAST) {
-                BS_AUTOCHECKBOX
-            } else if id == CMD_BROADCAST {
+        for (slot, (label, id, _)) in buttons.iter_mut().zip(LABELS) {
+            let style = if id == CMD_BROADCAST {
                 BS_PUSHLIKE | BS_AUTOCHECKBOX
             } else {
                 BS_PUSHBUTTON
@@ -135,7 +127,7 @@ impl Chrome {
             1,
         );
         SendMessageW(tab, TCM_SETITEMSIZE, 0, (40 << 16) | 174);
-        crate::theme::tabs(tab);
+        crate::theme::tabs(tab, true);
         let status = CreateWindowExW(
             0,
             w!("STATIC"),
@@ -207,19 +199,18 @@ impl Chrome {
 
     pub unsafe fn layout(self, width: i32, broadcast: bool) {
         let visible = LABELS.len() as i32 - i32::from(!broadcast);
-        let available = (width - 8 - 4 * (visible - 1)).max(0);
-        let fixed = 102;
-        let width_per_button = (available - fixed).max(0) / (visible - 1);
+        let base: i32 = LABELS
+            .iter()
+            .filter(|(_, id, _)| broadcast || *id != CMD_DEPLOY)
+            .map(|(_, _, minimum)| *minimum)
+            .sum();
+        let extra = (width - 8 - 4 * (visible - 1) - base).max(0) / visible;
         let mut x = 4;
-        for (index, button) in self.buttons.into_iter().enumerate() {
-            if LABELS[index].1 == CMD_DEPLOY && !broadcast {
+        for (button, (_, id, minimum)) in self.buttons.into_iter().zip(LABELS) {
+            if id == CMD_DEPLOY && !broadcast {
                 continue;
             }
-            let button_width = if LABELS[index].1 == CMD_POWERSHELL {
-                fixed
-            } else {
-                width_per_button
-            };
+            let button_width = minimum + extra;
             SetWindowPos(
                 button,
                 null_mut(),
@@ -303,7 +294,7 @@ impl Chrome {
     }
 
     pub unsafe fn availability(self, has_active: bool) {
-        for id in [CMD_MOVE, CMD_RECONNECT, CMD_CLOSE_TAB] {
+        for id in [CMD_MOVE, CMD_CLOSE_TAB] {
             EnableWindow(self.button(id), i32::from(has_active));
         }
     }
@@ -311,17 +302,11 @@ impl Chrome {
     fn button(self, id: u16) -> HWND {
         self.buttons[LABELS
             .iter()
-            .position(|(_, command)| *command == id)
+            .position(|(_, command, _)| *command == id)
             .unwrap()]
     }
 
-    pub unsafe fn shell(self, powershell: bool, active: bool) {
-        SendMessageW(
-            self.button(CMD_POWERSHELL),
-            BM_SETCHECK,
-            usize::from(powershell),
-            0,
-        );
+    pub unsafe fn shell(self, active: bool) {
         SendMessageW(self.local_tab, BM_SETCHECK, usize::from(active), 0);
     }
 
@@ -348,15 +333,6 @@ impl Chrome {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-    }
-
-    pub unsafe fn terminal_contrast(self, enabled: bool) {
-        SendMessageW(
-            self.button(CMD_TERMINAL_CONTRAST),
-            BM_SETCHECK,
-            usize::from(enabled),
-            0,
-        );
     }
 
     pub unsafe fn broadcast(self, available: bool, active: bool) {

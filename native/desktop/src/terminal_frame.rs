@@ -1,14 +1,92 @@
 // Reusable Win32 GDI back buffer for terminal frame presentation.
 // Single UI thread only; no synchronization.
 
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetClipBox,
-    SelectObject, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, ExtTextOutW, FillRect, GetClipBox, SelectObject, SetTextColor, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_TOP, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY,
 };
 
 const HGDI_ERROR: isize = -1;
 const MAX_AREA: i64 = 16_000_000;
+
+pub(super) trait Painter {
+    fn fill(&mut self, rect: RECT, color: COLORREF);
+    fn ascii(&mut self, x: i32, y: i32, advance: i32, text: &[u16], color: COLORREF);
+    fn text(&mut self, rect: RECT, cell: &vt100::Cell, bold: bool, color: COLORREF);
+}
+
+pub(super) struct GdiPainter<'a> {
+    dc: HDC,
+    fonts: &'a crate::fonts::Fonts,
+    font: HFONT,
+    advances: Vec<i32>,
+    text: Vec<u16>,
+}
+
+impl<'a> GdiPainter<'a> {
+    pub(super) fn new(dc: HDC, fonts: &'a crate::fonts::Fonts) -> Self {
+        Self {
+            dc,
+            fonts,
+            font: fonts.normal(),
+            advances: Vec::new(),
+            text: Vec::new(),
+        }
+    }
+
+    unsafe fn font(&mut self, font: HFONT) {
+        if self.font != font {
+            SelectObject(self.dc, font);
+            self.font = font;
+        }
+    }
+}
+
+impl Painter for GdiPainter<'_> {
+    fn fill(&mut self, rect: RECT, color: COLORREF) {
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            FillRect(self.dc, &rect, brush);
+            DeleteObject(brush);
+        }
+    }
+
+    fn ascii(&mut self, x: i32, y: i32, advance: i32, text: &[u16], color: COLORREF) {
+        self.advances.resize(text.len(), advance);
+        unsafe {
+            self.font(self.fonts.normal());
+            SetTextColor(self.dc, color);
+            ExtTextOutW(
+                self.dc,
+                x,
+                y,
+                0,
+                std::ptr::null(),
+                text.as_ptr(),
+                text.len() as u32,
+                self.advances.as_ptr(),
+            );
+        }
+    }
+
+    fn text(&mut self, mut rect: RECT, cell: &vt100::Cell, bold: bool, color: COLORREF) {
+        self.text.clear();
+        self.text.extend(cell.contents().encode_utf16());
+        unsafe {
+            self.font(self.fonts.for_cell(cell, bold));
+            SetTextColor(self.dc, color);
+            DrawTextW(
+                self.dc,
+                self.text.as_mut_ptr(),
+                self.text.len() as i32,
+                &mut rect,
+                DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE,
+            );
+        }
+    }
+}
 
 pub(super) struct Frame {
     mem_dc: HDC,

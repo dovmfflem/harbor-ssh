@@ -20,6 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows_sys::Win32::System::SystemServices::MK_SHIFT;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -43,10 +44,12 @@ mod services_preferences;
 mod services_table;
 mod services_tools;
 mod services_ui;
+mod settings_dialog;
 mod shell_drag;
 mod terminal_color_dialog;
 mod terminal_contrast;
 mod terminal_frame;
+mod terminal_gpu;
 mod terminal_keyboard;
 mod terminal_mouse;
 mod terminal_palette;
@@ -140,6 +143,7 @@ struct WindowState {
     file_view: (String, bool),
     wheel_delta: i32,
     frame: RefCell<Option<terminal_frame::Frame>>,
+    gpu: RefCell<terminal_gpu::Backend>,
     painted: RefCell<PaintedGrid>,
     directory: Option<String>,
     terminal_activity: u64,
@@ -150,12 +154,14 @@ struct WindowState {
 
 impl WindowState {
     fn new(hwnd: HWND, state_dir: Option<PathBuf>) -> Self {
+        let (font_size, follow_directory) =
+            services_preferences::settings(|value| (value.font_size, value.follow_directory));
         let mut parser = terminal_responses::parser(ROWS, COLS, 0);
         seed_preview(&mut parser);
         let mut st = WindowState {
             hwnd,
             parser,
-            fonts: fonts::Fonts::new(),
+            fonts: fonts::Fonts::at_height(font_size),
             surrogates: SurrogateBuffer::default(),
             cell_w: 8,
             cell_h: 16,
@@ -169,10 +175,11 @@ impl WindowState {
             file_view: (".".to_string(), true),
             wheel_delta: 0,
             frame: RefCell::default(),
+            gpu: RefCell::default(),
             painted: RefCell::default(),
             directory: None,
             terminal_activity: 0,
-            follow_directory: false,
+            follow_directory,
             online_mode: false,
             ready: false,
         };
@@ -287,7 +294,13 @@ impl WindowState {
             if hdc.is_null() {
                 return;
             }
-            self.present(hdc);
+            let mut bounds = RECT::default();
+            GetClientRect(self.hwnd, &mut bounds);
+            let accelerated = services_preferences::settings(|value| value.gpu_rendering)
+                && self.gpu.borrow_mut().present(self, bounds, self.revision());
+            if !accelerated {
+                self.present(hdc);
+            }
             EndPaint(self.hwnd, &ps);
         }
     }
@@ -295,28 +308,46 @@ impl WindowState {
     unsafe fn present(&self, dc: HDC) {
         let mut rect: RECT = zeroed();
         GetClientRect(self.hwnd, &mut rect);
-        let revision = PANES.with(|panes| {
-            panes
-                .borrow()
-                .get(&(self.hwnd as usize))
-                .map_or(0, |p| p.revision.get())
-        });
         if !terminal_frame::present(
             &mut self.frame.borrow_mut(),
             dc,
             rect.right,
             rect.bottom,
-            revision,
+            self.revision(),
             |memory, fresh| self.draw_changed_rows(memory, fresh),
         ) {
             self.draw(dc);
         }
     }
 
+    fn revision(&self) -> u64 {
+        PANES.with(|panes| {
+            panes
+                .borrow()
+                .get(&(self.hwnd as usize))
+                .map_or(0, |p| p.revision.get())
+        })
+    }
+
     unsafe fn draw_changed_rows(&self, dc: HDC, fresh: bool) {
+        let mut bounds = RECT::default();
+        GetClientRect(self.hwnd, &mut bounds);
+        let dirty = self.changed_rows(&mut self.painted.borrow_mut(), bounds, fresh);
+        if let Some(dirty) = dirty {
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+                self.draw(dc);
+                RestoreDC(dc, saved);
+            } else {
+                self.draw(dc);
+            }
+        }
+    }
+
+    fn changed_rows(&self, previous: &mut PaintedGrid, bounds: RECT, fresh: bool) -> Option<RECT> {
         let screen = self.parser.screen();
         let (rows, columns) = screen.size();
-        let mut previous = self.painted.borrow_mut();
         let full = fresh || previous.size != (rows, columns);
         if full {
             previous.size = (rows, columns);
@@ -353,49 +384,44 @@ impl WindowState {
         previous.selection = self.selection;
         previous.cursor = cursor;
         if full {
-            self.draw(dc);
+            Some(bounds)
         } else if first < rows {
-            let saved = SaveDC(dc);
-            if saved != 0 {
-                let mut bounds = RECT::default();
-                GetClientRect(self.hwnd, &mut bounds);
-                IntersectClipRect(
-                    dc,
-                    0,
-                    i32::from(first) * self.cell_h,
-                    bounds.right,
-                    (i32::from(last) + 1) * self.cell_h,
-                );
-                self.draw(dc);
-                RestoreDC(dc, saved);
-            } else {
-                self.draw(dc);
-            }
+            Some(RECT {
+                top: i32::from(first) * self.cell_h,
+                bottom: ((i32::from(last) + 1) * self.cell_h).min(bounds.bottom),
+                ..bounds
+            })
+        } else {
+            None
         }
     }
 
     unsafe fn draw(&self, hdc: HDC) {
         let mut dirty: RECT = zeroed();
         GetClipBox(hdc, &mut dirty);
+        let old_font = SelectObject(hdc, self.fonts.normal());
+        SetBkMode(hdc, TRANSPARENT as i32);
+        self.draw_cells(
+            &mut terminal_frame::GdiPainter::new(hdc, &self.fonts),
+            dirty,
+        );
+        SelectObject(hdc, old_font);
+    }
+
+    fn draw_cells(&self, painter: &mut impl terminal_frame::Painter, dirty: RECT) {
         let settings = terminal_palette::current();
         let palette = settings.colors();
         let background = palette[terminal_palette::BACKGROUND];
         let foreground = palette[terminal_palette::FOREGROUND];
-        let canvas = CreateSolidBrush(background);
-        FillRect(hdc, &dirty, canvas);
-        DeleteObject(canvas);
+        painter.fill(dirty, background);
         let cw = self.cell_w;
         let ch = self.cell_h;
-        let mut current_font = self.fonts.normal();
-        let old_font = SelectObject(hdc, current_font);
-        SetBkMode(hdc, TRANSPARENT as i32);
 
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         let (cy, cx) = screen.cursor_position();
         let cursor_visible = !screen.hide_cursor() && screen.scrollback() == 0;
 
-        let advances = vec![cw; usize::from(cols)];
         let mut contrast = terminal_contrast::enabled().then(terminal_contrast::Colors::default);
         let mut text = Vec::with_capacity(usize::from(cols));
         for row in 0..rows {
@@ -435,25 +461,10 @@ impl WindowState {
                     text.pop();
                 }
                 if !text.is_empty() {
-                    let font = self.fonts.normal();
-                    if current_font != font {
-                        SelectObject(hdc, font);
-                        current_font = font;
-                    }
                     let text_color = contrast.as_mut().map_or(foreground, |contrast| {
                         contrast.foreground(foreground, background, "text")
                     });
-                    SetTextColor(hdc, text_color);
-                    ExtTextOutW(
-                        hdc,
-                        TERMINAL_LEFT_PAD,
-                        y,
-                        0,
-                        null(),
-                        text.as_ptr(),
-                        text.len() as u32,
-                        advances.as_ptr(),
-                    );
+                    painter.ascii(TERMINAL_LEFT_PAD, y, cw, &text, text_color);
                 }
                 continue;
             }
@@ -471,7 +482,7 @@ impl WindowState {
                 let span = if wide { 2 } else { 1 };
                 let x = TERMINAL_LEFT_PAD + (col as i32) * cw;
                 let y = (row as i32) * ch;
-                let mut rc = RECT {
+                let rc = RECT {
                     left: x,
                     top: y,
                     right: x + cw * span,
@@ -490,9 +501,7 @@ impl WindowState {
                     fg = foreground;
                 }
                 if bg != background {
-                    let brush = CreateSolidBrush(bg);
-                    FillRect(hdc, &rc, brush);
-                    DeleteObject(brush as HGDIOBJ);
+                    painter.fill(rc, bg);
                 }
                 if contents.is_empty() {
                     continue;
@@ -500,54 +509,28 @@ impl WindowState {
                 if let Some(contrast) = &mut contrast {
                     fg = contrast.foreground(fg, bg, contents);
                 }
-                let font = self.fonts.for_cell(cell, bold);
-                if current_font != font {
-                    SelectObject(hdc, font);
-                    current_font = font;
-                }
-                SetTextColor(hdc, fg);
-                let mut wbuf: Vec<u16> = contents.encode_utf16().collect();
-                DrawTextW(
-                    hdc,
-                    wbuf.as_mut_ptr(),
-                    wbuf.len() as i32,
-                    &mut rc,
-                    DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE,
-                );
+                painter.text(rc, cell, bold, fg);
             }
         }
 
         if cursor_visible && cy < rows && cx < cols {
             let x = TERMINAL_LEFT_PAD + (cx as i32) * cw;
             let y = (cy as i32) * ch;
-            let mut rc = RECT {
+            let rc = RECT {
                 left: x,
                 top: y,
                 right: x + cw,
                 bottom: y + ch,
             };
-            let brush = CreateSolidBrush(palette[terminal_palette::CURSOR]);
-            FillRect(hdc, &rc, brush);
-            DeleteObject(brush as HGDIOBJ);
+            painter.fill(rc, palette[terminal_palette::CURSOR]);
             if let Some(cell) = screen.cell(cy, cx) {
                 let contents = cell.contents();
                 if !contents.is_empty() {
                     let (_, bold) = settings.foreground_style(cell.fgcolor(), cell.bold());
-                    SelectObject(hdc, self.fonts.for_cell(cell, bold));
-                    SetTextColor(hdc, background);
-                    let mut wbuf: Vec<u16> = contents.encode_utf16().collect();
-                    DrawTextW(
-                        hdc,
-                        wbuf.as_mut_ptr(),
-                        wbuf.len() as i32,
-                        &mut rc,
-                        DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE,
-                    );
+                    painter.text(rc, cell, bold, background);
                 }
             }
         }
-
-        SelectObject(hdc, old_font);
     }
 }
 
@@ -615,10 +598,51 @@ unsafe fn redraw_terminal_colors() {
         with_state(hwnd, |pane| {
             if let Some(state) = pane.borrow().as_ref() {
                 state.frame.borrow_mut().take();
+                state.gpu.borrow_mut().invalidate();
             }
         });
         redraw(hwnd);
     }
+}
+
+unsafe fn apply_terminal_appearance(font_size: i32) {
+    let windows = PANES.with(|panes| panes.borrow().keys().copied().collect::<Vec<_>>());
+    for window in windows {
+        let hwnd = window as HWND;
+        with_state(hwnd, |pane| {
+            if let Some(state) = pane.borrow_mut().as_mut() {
+                state.fonts = fonts::Fonts::at_height(font_size);
+                state.measure_font();
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &mut client);
+                state.resize(client.right, client.bottom);
+                state.frame.borrow_mut().take();
+                state.gpu.replace(terminal_gpu::Backend::default());
+            }
+        });
+        redraw(hwnd);
+    }
+}
+
+unsafe fn reset_terminal_gpu() {
+    let windows = PANES.with(|panes| panes.borrow().keys().copied().collect::<Vec<_>>());
+    for window in windows {
+        let hwnd = window as HWND;
+        with_state(hwnd, |pane| {
+            if let Some(state) = pane.borrow().as_ref() {
+                state.gpu.replace(terminal_gpu::Backend::default());
+            }
+        });
+        redraw(hwnd);
+    }
+}
+
+fn terminal_gpu_status(hwnd: HWND) -> Option<&'static str> {
+    with_state(hwnd, |pane| {
+        pane.borrow()
+            .as_ref()
+            .map(|state| state.gpu.borrow().status())
+    })
 }
 
 // ---------- Entry ----------
@@ -695,14 +719,13 @@ unsafe fn create_window_for(parent: HWND, state_dir: Option<PathBuf>) -> HWND {
     hwnd
 }
 
-unsafe fn start_local_shell(hwnd: HWND, powershell: bool, restart: bool) {
+unsafe fn start_local_shell(hwnd: HWND, powershell: bool) {
     with_state(hwnd, |cell| {
         let mut state = cell.borrow_mut();
         let Some(state) = state.as_mut() else { return };
-        if state.local.is_some() && !restart {
+        if state.local.is_some() {
             return;
         }
-        drop(state.local.take());
         let (rows, cols) = state.parser.screen().size();
         state.parser = terminal_responses::parser(rows, cols, SCROLLBACK_ROWS);
         state.selection.clear();
@@ -890,7 +913,13 @@ unsafe fn terminal_pretranslate(msg: &MSG) -> bool {
     if ctrl && ((shift && vk == u16::from(b'C')) || vk == VK_INSERT) {
         return copy_selection(msg.hwnd);
     }
-    if (shift && ctrl && vk == u16::from(b'V')) || (shift && vk == VK_INSERT) {
+    if terminal_keyboard::is_paste(
+        vk,
+        shift,
+        alt,
+        ctrl,
+        services_preferences::settings(|value| value.ctrl_v_paste),
+    ) {
         do_paste(msg.hwnd);
         return true;
     }
@@ -947,7 +976,7 @@ unsafe fn mouse_report(hwnd: HWND, msg: u32, buttons: WPARAM, pos: LPARAM) -> bo
         ScreenToClient(hwnd, &mut point);
     }
     // Shift preserves local selection in mouse-aware terminal applications.
-    if GetKeyState(VK_SHIFT as i32) < 0 {
+    if buttons & MK_SHIFT as usize != 0 || GetKeyState(VK_SHIFT as i32) < 0 {
         return false;
     }
     let modifiers = u8::from(GetKeyState(VK_MENU as i32) < 0) * 8
@@ -1243,6 +1272,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_state(hwnd, |cell| {
                 if let Some(st) = cell.borrow().as_ref() {
                     st.frame.borrow_mut().take();
+                    st.gpu.borrow_mut().release();
                 }
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1264,6 +1294,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             let delta = (wparam >> 16) as i16;
+            let (steps, sent_keys) = with_state(hwnd, |cell| {
+                let mut state = cell.borrow_mut();
+                let Some(st) = state.as_mut() else {
+                    return (0, false);
+                };
+                st.wheel_delta += i32::from(delta);
+                let steps = st.wheel_delta / WHEEL_DELTA as i32;
+                st.wheel_delta %= WHEEL_DELTA as i32;
+                let shift = wparam & MK_SHIFT as usize != 0 || GetKeyState(VK_SHIFT as i32) < 0;
+                if services_preferences::settings(|value| value.alternate_scroll) {
+                    if let Some(keys) =
+                        terminal_mouse::alternate_scroll_keys(st.parser.screen(), steps, shift)
+                    {
+                        st.input(&keys);
+                        return (steps, true);
+                    }
+                }
+                (steps, false)
+            });
+            if steps == 0 || sent_keys {
+                return 0;
+            }
             let mut lines = 3u32;
             SystemParametersInfoW(
                 SPI_GETWHEELSCROLLLINES,
@@ -1271,20 +1323,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 (&mut lines as *mut u32).cast(),
                 0,
             );
-            let steps = with_state(hwnd, |cell| {
-                let mut state = cell.borrow_mut();
-                let Some(st) = state.as_mut() else { return 0 };
-                st.wheel_delta += i32::from(delta);
-                let steps = st.wheel_delta / 120;
-                st.wheel_delta %= 120;
-                steps
-            });
-            if steps != 0 {
-                if lines == u32::MAX {
-                    scroll_pane(hwnd, steps, true);
-                } else {
-                    scroll_pane(hwnd, steps * lines.min(u32::from(MAX_ROWS)) as i32, false);
-                }
+            if lines == u32::MAX {
+                scroll_pane(hwnd, steps, true);
+            } else {
+                scroll_pane(hwnd, steps * lines.min(u32::from(MAX_ROWS)) as i32, false);
             }
             0
         }
@@ -1436,7 +1478,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             SetFocus(hwnd);
-            do_paste(hwnd);
+            if services_preferences::settings(|value| value.right_click_paste) {
+                do_paste(hwnd);
+            }
             0
         }
         WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATE => {
@@ -1712,6 +1756,50 @@ mod tests {
                     .contents()),
                 "한글A"
             );
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn win32_wheel_moves_the_alternate_screen_cursor_without_mouse_tracking() {
+        unsafe {
+            let hwnd = create_window(None);
+            assert!(!hwnd.is_null());
+            let feed = |bytes: &[u8]| {
+                with_state(hwnd, |state| {
+                    state.borrow_mut().as_mut().unwrap().feed(bytes);
+                });
+            };
+            let cursor = || {
+                with_state(hwnd, |state| {
+                    state
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .parser
+                        .screen()
+                        .cursor_position()
+                })
+            };
+            let wheel = |delta: i16, modifiers: u32| {
+                let wparam = ((delta as u16 as usize) << 16) | modifiers as usize;
+                SendMessageW(hwnd, WM_MOUSEWHEEL, wparam, 0);
+            };
+            feed(b"\x1b[3;4H");
+            wheel(-120, 0);
+            assert_eq!(cursor(), (2, 3));
+            feed(b"\x1b[?1049h\x1b[3;4H");
+            wheel(-60, 0);
+            assert_eq!(cursor(), (2, 3));
+            wheel(-60, 0);
+            assert_eq!(cursor(), (3, 3));
+            wheel(120, MK_SHIFT);
+            assert_eq!(cursor(), (3, 3));
+            wheel(120, 0);
+            assert_eq!(cursor(), (2, 3));
+            feed(b"\x1b[?1049l");
+            wheel(-120, 0);
+            assert_eq!(cursor(), (2, 3));
             DestroyWindow(hwnd);
         }
     }

@@ -53,8 +53,16 @@ pub(super) unsafe fn profile(
         .unwrap_or(true);
     let port_default = editing
         .and_then(|p| uval(p, "port"))
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "22".into());
+        .unwrap_or_else(|| {
+            if editing.is_some() {
+                22
+            } else {
+                u64::from(crate::services_preferences::settings(|value| {
+                    value.ssh_port
+                }))
+            }
+        })
+        .to_string();
 
     let mut folder_choices = model.choices(None);
     if folder_choices.is_empty() {
@@ -134,7 +142,10 @@ pub(super) unsafe fn profile(
             id: F_MONITOR,
             label: "서버 상태 표시".into(),
             kind: Kind::Check,
-            value: if editing.is_none_or(harbor_profile_store::monitors_server) {
+            value: if editing.map_or_else(
+                || crate::services_preferences::settings(|value| value.monitor_new_sessions),
+                harbor_profile_store::monitors_server,
+            ) {
                 "1".into()
             } else {
                 String::new()

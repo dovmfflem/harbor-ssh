@@ -1,8 +1,6 @@
-//! Native preference persistence for the user's chosen Windows download directory.
-//!
-//! Storage location: `%LOCALAPPDATA%/Harbor SSH/native/download-directory.json`.
-//! The file contains a UTF-8 JSON string holding an absolute directory path.
+//! Native preferences stored under `%LOCALAPPDATA%/Harbor SSH/native`.
 
+use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,20 +18,117 @@ const LIBRARY_WIDTH_FILE: &str = "library-tree-width.json";
 const LOCAL_SHELL_FILE: &str = "local-shell.json";
 const TERMINAL_CONTRAST_FILE: &str = "terminal-contrast.json";
 const TERMINAL_PALETTE_FILE: &str = "terminal-colors.json";
+const CTRL_V_PASTE_FILE: &str = "terminal-ctrl-v-paste.json";
+const SETTINGS_FILE: &str = "settings.json";
 const RECENT_LIMIT: usize = 50;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Settings {
+    pub powershell: bool,
+    pub show_recent: bool,
+    pub remember_recent: bool,
+    pub confirm_close: bool,
+    pub font_size: i32,
+    pub contrast: bool,
+    pub gpu_rendering: bool,
+    pub ctrl_v_paste: bool,
+    pub right_click_paste: bool,
+    pub alternate_scroll: bool,
+    pub ssh_port: u16,
+    pub monitor_new_sessions: bool,
+    pub download_folder: Option<PathBuf>,
+    pub follow_directory: bool,
+    pub auto_number_downloads: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            powershell: false,
+            show_recent: true,
+            remember_recent: true,
+            confirm_close: true,
+            font_size: 16,
+            contrast: true,
+            gpu_rendering: false,
+            ctrl_v_paste: true,
+            right_click_paste: true,
+            alternate_scroll: true,
+            ssh_port: 22,
+            monitor_new_sessions: true,
+            download_folder: None,
+            follow_directory: false,
+            auto_number_downloads: false,
+        }
+    }
+}
+
+pub(crate) const FONT_SIZE_RANGE: std::ops::RangeInclusive<i32> = 10..=32;
+
+thread_local! {
+    static SETTINGS: RefCell<Settings> = RefCell::new(
+        app_dir().as_deref().map_or_else(Settings::default, load_settings)
+    );
+}
+
+fn load_settings(dir: &Path) -> Settings {
+    if let Some(value) = read_preference(dir, SETTINGS_FILE) {
+        if let Ok(mut settings) = serde_json::from_value::<Settings>(value) {
+            if !FONT_SIZE_RANGE.contains(&settings.font_size) {
+                settings.font_size = Settings::default().font_size;
+            }
+            if settings.ssh_port == 0 {
+                settings.ssh_port = 22;
+            }
+            settings.download_folder = settings.download_folder.filter(|path| path.is_absolute());
+            return settings;
+        }
+    }
+    let boolean = |file, default| {
+        read_preference(dir, file)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(default)
+    };
+    Settings {
+        powershell: boolean(LOCAL_SHELL_FILE, false),
+        contrast: boolean(TERMINAL_CONTRAST_FILE, true),
+        ctrl_v_paste: boolean(CTRL_V_PASTE_FILE, true),
+        download_folder: load_from_dir(dir),
+        ..Settings::default()
+    }
+}
+
+pub(crate) fn settings<R>(read: impl FnOnce(&Settings) -> R) -> R {
+    SETTINGS.with(|value| read(&value.borrow()))
+}
+
+pub(crate) fn save_settings(value: Settings) -> Result<(), String> {
+    if let Some(folder) = &value.download_folder {
+        if settings(|previous| previous.download_folder.as_ref() != Some(folder)) {
+            validate_target(folder)?;
+        }
+    }
+    let dir =
+        app_dir().ok_or_else(|| "Windows 사용자 설정 폴더를 찾을 수 없습니다.".to_string())?;
+    let json = serde_json::to_value(&value).map_err(|error| error.to_string())?;
+    write_preference(&dir, SETTINGS_FILE, &json)?;
+    SETTINGS.with(|current| current.replace(value));
+    Ok(())
+}
+
 /// Returns the persisted download directory, if present and valid.
 pub fn saved_download_folder() -> Option<PathBuf> {
-    let dir = app_dir()?;
-    load_from_dir(&dir)
+    settings(|value| value.download_folder.clone())
 }
 
 /// Persists `path` as the user's download directory.
 pub fn save_download_folder(path: &Path) -> Result<(), String> {
-    let dir = app_dir().ok_or_else(|| "cannot locate LOCALAPPDATA".to_string())?;
-    save_to_dir(&dir, path)
+    let mut value = settings(Clone::clone);
+    value.download_folder = Some(path.to_owned());
+    save_settings(value)
 }
 
 pub fn recent_sessions() -> Vec<String> {
@@ -65,6 +160,9 @@ pub fn remember_preset(id: &str) {
 }
 
 fn remember(file: &str, id: &str) {
+    if !settings(|value| value.remember_recent) {
+        return;
+    }
     let Some(dir) = app_dir() else { return };
     let mut recent = recent(file);
     if recent.first().is_some_and(|first| first == id) {
@@ -114,32 +212,6 @@ fn app_dir() -> Option<PathBuf> {
     Some(local.join("Harbor SSH").join("native"))
 }
 
-pub fn local_powershell() -> bool {
-    app_dir()
-        .and_then(|dir| read_preference(&dir, LOCAL_SHELL_FILE))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-}
-
-pub fn save_local_powershell(powershell: bool) -> Result<(), String> {
-    let dir =
-        app_dir().ok_or_else(|| "Windows 사용자 설정 폴더를 찾을 수 없습니다.".to_string())?;
-    write_preference(&dir, LOCAL_SHELL_FILE, &serde_json::json!(powershell))
-}
-
-pub fn terminal_contrast() -> bool {
-    app_dir()
-        .and_then(|dir| read_preference(&dir, TERMINAL_CONTRAST_FILE))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(true)
-}
-
-pub fn save_terminal_contrast(enabled: bool) -> Result<(), String> {
-    let dir =
-        app_dir().ok_or_else(|| "Windows 사용자 설정 폴더를 찾을 수 없습니다.".to_string())?;
-    write_preference(&dir, TERMINAL_CONTRAST_FILE, &serde_json::json!(enabled))
-}
-
 pub fn terminal_palette() -> Option<serde_json::Value> {
     read_preference(&app_dir()?, TERMINAL_PALETTE_FILE)
 }
@@ -183,6 +255,7 @@ fn read_preference(dir: &Path, name: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&buf).ok()
 }
 
+#[cfg(test)]
 fn save_to_dir(dir: &Path, path: &Path) -> Result<(), String> {
     validate_target(path)?;
     let path_str = path
@@ -303,5 +376,50 @@ mod tests {
         fs::write(&f, b"\"relative\\path\"").unwrap();
         assert!(load_from_dir(&app).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn consolidated_settings_read_legacy_then_use_saved_values() {
+        let root = temp_root("settings");
+        let downloads = root.join("Downloads");
+        for (name, value) in [
+            (LOCAL_SHELL_FILE, serde_json::json!(true)),
+            (TERMINAL_CONTRAST_FILE, serde_json::json!(false)),
+            (CTRL_V_PASTE_FILE, serde_json::json!(false)),
+            (FILE_NAME, serde_json::json!(&downloads)),
+        ] {
+            write_preference(&root, name, &value).unwrap();
+        }
+        let mut settings = load_settings(&root);
+        assert!(settings.powershell);
+        assert!(!settings.contrast);
+        assert!(!settings.ctrl_v_paste);
+        assert!(settings.alternate_scroll);
+        assert_eq!(settings.download_folder.as_ref(), Some(&downloads));
+        settings.ssh_port = 2201;
+        settings.font_size = 21;
+        settings.follow_directory = true;
+        settings.download_folder = None;
+        write_preference(
+            &root,
+            SETTINGS_FILE,
+            &serde_json::to_value(settings).unwrap(),
+        )
+        .unwrap();
+        let settings = load_settings(&root);
+        assert_eq!(settings.ssh_port, 2201);
+        assert_eq!(settings.font_size, 21);
+        assert!(settings.follow_directory);
+        assert!(settings.download_folder.is_none());
+        for file in [
+            LOCAL_SHELL_FILE,
+            TERMINAL_CONTRAST_FILE,
+            CTRL_V_PASTE_FILE,
+            FILE_NAME,
+            SETTINGS_FILE,
+        ] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
     }
 }

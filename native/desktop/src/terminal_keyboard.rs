@@ -9,6 +9,10 @@
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
+pub(super) fn is_paste(vk: u16, shift: bool, alt: bool, ctrl: bool, ctrl_v: bool) -> bool {
+    (ctrl && !alt && vk == u16::from(b'V') && (shift || ctrl_v)) || (shift && vk == VK_INSERT)
+}
+
 /// Encode a virtual-key event into an xterm keyboard sequence.
 ///
 /// Returns `None` when the key should be left to `WM_CHAR` (or is not
@@ -123,6 +127,17 @@ mod tests {
 
     fn enc(vk: u16, app: bool, shift: bool, alt: bool, ctrl: bool) -> Option<String> {
         encode(vk, app, shift, alt, ctrl).map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn plain_ctrl_v_depends_on_the_paste_setting() {
+        let v = u16::from(b'V');
+        assert!(is_paste(v, false, false, true, true));
+        assert!(!is_paste(v, false, false, true, false));
+        assert!(!is_paste(v, false, true, true, true));
+        assert!(!is_paste(v, false, false, false, true));
+        assert!(is_paste(v, true, false, true, false));
+        assert!(is_paste(VK_INSERT, true, false, false, false));
     }
 
     #[test]

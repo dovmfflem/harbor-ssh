@@ -17,7 +17,8 @@
 //! * `Utf8` — same framing as `Default` but coordinates up to 2015.
 //! * `Sgr` — `ESC [ < Cb ; Cx ; Cy M` (press/move/wheel) or `m` (release).
 
-use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+use vt100::{MouseProtocolEncoding, MouseProtocolMode, Screen};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
 
 /// A single logical mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,21 @@ pub(super) enum Action {
 const LEGACY_MAX_COORD: u16 = 223;
 /// UTF8 framing caps coordinates at 2015.
 const UTF8_MAX_COORD: u16 = 2015;
+
+/// Translate one wheel detent to one arrow key in full-screen terminal apps.
+pub(super) fn alternate_scroll_keys(screen: &Screen, steps: i32, shift: bool) -> Option<Vec<u8>> {
+    if steps == 0
+        || shift
+        || !screen.alternate_screen()
+        || screen.mouse_protocol_mode() != MouseProtocolMode::None
+    {
+        return None;
+    }
+    let key = if steps > 0 { VK_UP } else { VK_DOWN };
+    let sequence =
+        super::terminal_keyboard::encode(key, screen.application_cursor(), false, false, false)?;
+    Some(sequence.repeat(steps.unsigned_abs() as usize))
+}
 
 /// Encode `action` for the given protocol mode/encoding and zero-based `(row, col)`.
 ///
@@ -114,6 +130,28 @@ pub(super) fn encode(
 mod tests {
     use super::*;
     use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as M};
+
+    #[test]
+    fn alternate_scroll_preserves_normal_scrollback_and_mouse_reporting() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        assert_eq!(alternate_scroll_keys(parser.screen(), 1, false), None);
+        parser.process(b"\x1b[?1049h");
+        assert_eq!(
+            alternate_scroll_keys(parser.screen(), 2, false).unwrap(),
+            b"\x1b[A\x1b[A"
+        );
+        assert_eq!(alternate_scroll_keys(parser.screen(), 0, false), None);
+        assert_eq!(alternate_scroll_keys(parser.screen(), -1, true), None);
+        parser.process(b"\x1b[?1h");
+        assert_eq!(
+            alternate_scroll_keys(parser.screen(), -1, false).unwrap(),
+            b"\x1bOB"
+        );
+        parser.process(b"\x1b[?1002h");
+        assert_eq!(alternate_scroll_keys(parser.screen(), -1, false), None);
+        parser.process(b"\x1b[?1002l\x1b[?1049l");
+        assert_eq!(alternate_scroll_keys(parser.screen(), -1, false), None);
+    }
 
     #[test]
     fn none_mode_is_silent() {

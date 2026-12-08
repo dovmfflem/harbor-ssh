@@ -703,16 +703,18 @@ dependencies = [
 
 [[package]]
 name = "harbor-desktop"
-version = "1.12.17"
+version = "1.12.23"
 dependencies = [
  "harbor-profile-store",
  "harbor-session-import",
  "harbor-ssh-transport",
+ "serde",
  "serde_json",
  "tokio",
  "vt100",
  "windows",
  "windows-core",
+ "windows-numerics",
  "windows-sys 0.61.2",
  "zeroize",
 ]

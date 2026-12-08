@@ -141,6 +141,10 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn new() -> Self {
+        Self::at_height(16)
+    }
+
+    pub fn at_height(pixels: i32) -> Self {
         let mut handles = [std::ptr::null_mut(); 8];
         let mut owned = [false; 8];
         for i in 0..8 {
@@ -148,7 +152,7 @@ impl Fonts {
             let italic = i & 2 != 0;
             let underline = i & 4 != 0;
             let mut lf: LOGFONTW = unsafe { zeroed() };
-            lf.lfHeight = -16;
+            lf.lfHeight = -pixels;
             lf.lfWeight = if bold { FW_BOLD } else { FW_NORMAL } as i32;
             lf.lfItalic = italic as u8;
             lf.lfUnderline = underline as u8;
