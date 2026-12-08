@@ -316,8 +316,8 @@ unsafe fn field_frame(hwnd: HWND, dc: HDC, padded: bool) {
     }
 }
 
-pub unsafe fn tabs(hwnd: HWND) {
-    SetWindowSubclass(hwnd, Some(tab_proc), 0, 0);
+pub unsafe fn tabs(hwnd: HWND, terminal: bool) {
+    SetWindowSubclass(hwnd, Some(tab_proc), 0, usize::from(terminal));
 }
 
 pub unsafe fn combo(hwnd: HWND) {
@@ -785,9 +785,10 @@ unsafe extern "system" fn tab_proc(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
-    if msg == WM_RBUTTONUP {
+    let terminal = data != 0;
+    if msg == WM_RBUTTONUP && terminal {
         let mut point = POINT {
             x: lp as i16 as i32,
             y: (lp >> 16) as i16 as i32,
@@ -802,12 +803,12 @@ unsafe extern "system" fn tab_proc(
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
-                draw_tabs(hwnd, dc);
+                draw_tabs(hwnd, dc, terminal);
                 EndPaint(hwnd, &paint);
                 return 0;
             }
             WM_PRINTCLIENT => {
-                draw_tabs(hwnd, wp as HDC);
+                draw_tabs(hwnd, wp as HDC, terminal);
                 return 0;
             }
             _ => {}
@@ -819,7 +820,7 @@ unsafe extern "system" fn tab_proc(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-unsafe fn draw_tabs(hwnd: HWND, dc: HDC) {
+unsafe fn draw_tabs(hwnd: HWND, dc: HDC, terminal: bool) {
     let mut band = RECT::default();
     GetClientRect(hwnd, &mut band);
     FillRect(dc, &band, brush(CHROME));
@@ -873,6 +874,24 @@ unsafe fn draw_tabs(hwnd: HWND, dc: HDC) {
             index as usize,
             &mut item as *mut _ as LPARAM,
         );
+        if !terminal {
+            label(
+                dc,
+                font,
+                &mut rect,
+                &text,
+                if active { PAPER } else { MUTED },
+                DT_CENTER,
+            );
+            if active
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == hwnd
+                && SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
+            {
+                InflateRect(&mut rect, -4, -4);
+                row_focus(dc, &rect);
+            }
+            continue;
+        }
         let color = if active { ACCENT } else { MUTED };
         let x = rect.left + 13;
         let y = (rect.top + rect.bottom) / 2;

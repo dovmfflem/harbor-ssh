@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::COLORREF;
@@ -7,18 +6,8 @@ use crate::{rgb, services_preferences};
 
 const MIN_RATIO: f64 = 4.5;
 
-thread_local! {
-    static ENABLED: Cell<bool> = Cell::new(services_preferences::terminal_contrast());
-}
-
 pub(super) fn enabled() -> bool {
-    ENABLED.with(Cell::get)
-}
-
-pub(super) fn set_enabled(value: bool) -> Result<(), String> {
-    services_preferences::save_terminal_contrast(value)?;
-    ENABLED.with(|enabled| enabled.set(value));
-    Ok(())
+    services_preferences::settings(|value| value.contrast)
 }
 
 fn channels(color: COLORREF) -> [u8; 3] {

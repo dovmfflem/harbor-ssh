@@ -1,4 +1,5 @@
 //! Local session store for Harbor SSH on Windows.
+mod archive;
 mod disk;
 mod library;
 mod sessions;

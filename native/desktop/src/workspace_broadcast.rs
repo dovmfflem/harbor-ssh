@@ -13,7 +13,7 @@ use windows_sys::{
     },
 };
 
-use super::{desk, edit_desk, render, wide, Desk, TabId, TOP_HEIGHT};
+use super::{desk, edit_desk, render, wide, Desk, Tab, TabId, TOP_HEIGHT};
 
 pub const EXCLUDE: u16 = 4430;
 const GAP: i32 = 7;
@@ -25,6 +25,15 @@ pub(super) struct Broadcast {
     pub excluded: HashSet<TabId>,
     return_to_library: bool,
     return_to_local: bool,
+}
+
+pub(super) fn included(window: &Desk) -> impl Iterator<Item = &Tab> {
+    window.tabs.iter().filter(|tab| {
+        window
+            .broadcast
+            .as_ref()
+            .is_some_and(|mode| !mode.excluded.contains(&tab.id))
+    })
 }
 
 thread_local! {
@@ -86,6 +95,7 @@ pub unsafe fn checkbox(hwnd: HWND, control: HWND) {
         mode.focus
     })
     .flatten();
+    super::refresh_deploy_button(hwnd);
     if let Some(tab) =
         desk(hwnd).and_then(|window| window.tabs.into_iter().find(|tab| Some(tab.id) == focus))
     {
@@ -136,11 +146,12 @@ pub unsafe fn display(window: &Desk, width: i32, bottom: i32, focus: bool) {
     let rects = cells(width, bottom, window.tabs.len());
     for (index, tab) in window.tabs.iter().enumerate() {
         crate::services_ui::set_active(tab.hwnd, false, None, false);
+        let caption = format!("제외 · {}", tab.title(&window.tabs));
         let control = *controls.entry(tab.id).or_insert_with(|| {
             let control = CreateWindowExW(
                 0,
                 w!("BUTTON"),
-                wide(&format!("제외 · {} · {}", tab.label, tab.id)).as_ptr(),
+                wide(&caption).as_ptr(),
                 WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 0,
                 0,
@@ -154,6 +165,9 @@ pub unsafe fn display(window: &Desk, width: i32, bottom: i32, focus: bool) {
             SendMessageW(control, WM_SETFONT, crate::fonts::ui_font() as usize, 0);
             control
         });
+        if crate::library_ui::win::text(control) != caption {
+            crate::library_ui::win::set_text(control, &caption);
+        }
         let Some(rect) = rects.get(index) else {
             ShowWindow(control, SW_HIDE);
             ShowWindow(tab.hwnd, SW_HIDE);

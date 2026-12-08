@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 const LIMIT: u64 = 64 * 1024 * 1024;
 const SIZE_ERROR: &str = "64 MiB 이하의 세션 파일을 선택하세요.";
-const INVALID: &str = "지원하는 세션 형식이 아닙니다. MobaXterm 북마크 파일이나 WindTerm의 user.sessions를 선택하세요.";
+const INVALID: &str =
+    "Harbor SSH JSON, MobaXterm 북마크 또는 WindTerm의 user.sessions 파일을 선택하세요.";
 
 /// Preview a selected file without applying changes to the session library.
 pub fn preview_file(path: &Path) -> Result<Value, String> {
@@ -35,6 +36,25 @@ fn result(outcome: Outcome) -> Result<Value, String> {
 }
 
 fn file_preview(text: &str, filename: &str) -> Result<Value, String> {
+    if text.trim_start().starts_with('{') {
+        if let Ok(mut archive) = serde_json::from_str::<Value>(text) {
+            if archive["format"] == "harbor-ssh.sessions" {
+                if archive["version"] != 1 {
+                    return Err("이 버전의 Harbor SSH에서 열 수 없는 세션 백업입니다.".into());
+                }
+                if !archive["folders"].is_array() || !archive["sessions"].is_array() {
+                    return Err("세션 백업 파일의 형식이 올바르지 않습니다.".into());
+                }
+                return Ok(json!({
+                    "source": "Harbor SSH",
+                    "filename": filename,
+                    "rows": archive["sessions"].take(),
+                    "archiveFolders": archive["folders"].take(),
+                    "skipped": 0
+                }));
+            }
+        }
+    }
     let mut value = match preview::import(text, filename) {
         Outcome::Fatal => {
             let Some(first) = replace_unpaired(text, '\u{e000}') else {
@@ -115,6 +135,21 @@ fn replace_unpaired(input: &str, replacement: char) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harbor_archive_previews_empty_folders_and_checks_version() {
+        let backup =
+            r#"{"format":"harbor-ssh.sessions","version":1,"folders":[["Empty"]],"sessions":[]}"#;
+        let preview = file_preview(backup, "backup.json").unwrap();
+        assert_eq!(preview["source"], "Harbor SSH");
+        assert_eq!(preview["rows"], json!([]));
+        assert_eq!(preview["archiveFolders"], json!([["Empty"]]));
+        assert!(file_preview(
+            &backup.replace("\"version\":1", "\"version\":2"),
+            "backup.json"
+        )
+        .is_err());
+    }
 
     #[test]
     fn unusable_host_does_not_hide_other_sessions() {

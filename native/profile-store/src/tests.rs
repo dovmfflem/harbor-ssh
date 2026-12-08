@@ -10,6 +10,79 @@ fn scratch() -> PathBuf {
 }
 
 #[test]
+fn session_archive_restores_nested_and_empty_folders_without_credentials() {
+    let source = scratch();
+    let target = scratch();
+    let store_file = source.join("sessions.json");
+    let mut profile = json!({
+        "id": "first", "folderId": "nested", "name": "개발", "host": "dev.invalid",
+        "user": "demo", "port": 2201, "auth": "key", "keyFile": "C:/keys/demo",
+        "monitor": false,
+        "localForwards": [{"listenPort": 15432, "targetHost": "db.internal", "targetPort": 5432}],
+        "secret": "opaque-secret", "credentialVersion": "private-version"
+    });
+    let original = profile.clone();
+    profile["id"] = json!("second");
+    let fixture = json!({
+        "sessions": [original, profile],
+        "folders": [
+            {"id": "root", "name": "Work"},
+            {"id": "nested", "parentId": "root", "name": "한국"},
+            {"id": "empty", "parentId": "root", "name": "Empty"}
+        ],
+        "hosts": {"dev.invalid": "SHA256:fixture-key"},
+        "presets": [{"name": "private-preset"}]
+    });
+    fs::write(&store_file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let store = HarborStore::open_fixture(&source).unwrap();
+    let archive_file = source.join("backup.json");
+    assert!(store.export_sessions(&store_file).is_err());
+    assert_eq!(store.export_sessions(&archive_file).unwrap(), (2, 3));
+    assert_eq!(store.export_sessions(&archive_file).unwrap(), (2, 3));
+    assert_eq!(store.read().unwrap(), fixture);
+    let archive_text = fs::read_to_string(&archive_file).unwrap();
+    for private in [
+        "opaque-secret",
+        "private-version",
+        "fixture-key",
+        "private-preset",
+    ] {
+        assert!(!archive_text.contains(private));
+    }
+
+    let archive: Value = serde_json::from_str(&archive_text).unwrap();
+    let rows = archive["sessions"].as_array().unwrap();
+    let folders = archive["folders"].as_array().unwrap();
+    let restored = HarborStore::open_fixture(&target).unwrap();
+    assert_eq!(
+        restored.import_archive(rows, folders, "").unwrap(),
+        (2, 0, 3)
+    );
+    assert_eq!(
+        restored.import_archive(rows, folders, "").unwrap(),
+        (0, 2, 0)
+    );
+    let library = restored.library().unwrap();
+    assert_eq!(library["folders"][2]["name"], "Empty");
+    assert_eq!(
+        library["sessions"][0]["folderId"],
+        library["folders"][1]["id"]
+    );
+    assert_eq!(library["sessions"][0]["port"], 2201);
+    assert_eq!(library["sessions"][0]["keyFile"], "C:/keys/demo");
+    assert_eq!(library["sessions"][0]["remembered"], false);
+    assert_eq!(library["sessions"][0]["monitor"], false);
+    assert_eq!(
+        library["sessions"][0]["localForwards"],
+        rows[0]["localForwards"]
+    );
+    drop(restored);
+    drop(store);
+    fs::remove_dir_all(source).unwrap();
+    fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
 fn library_moves_validation_and_unknown_fields() {
     let dir = scratch();
     fs::write(dir.join("sessions.json"),serde_json::to_vec(&json!({"sessions":[{"id":"s","name":"fixture","future":17,"secret":"opaque"}],"hosts":{},"siteExtension":{"keep":true}})).unwrap()).unwrap();

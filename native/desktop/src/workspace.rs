@@ -14,7 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{NMHDR, TCN_SELCHANGE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_MENU, VK_OEM_COMMA, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -26,6 +26,8 @@ mod workspace_actions;
 mod workspace_broadcast;
 #[path = "workspace_chrome.rs"]
 mod workspace_chrome;
+#[path = "workspace_deploy.rs"]
+mod workspace_deploy;
 #[path = "workspace_dialog.rs"]
 mod workspace_dialog;
 #[path = "workspace_drag.rs"]
@@ -40,6 +42,7 @@ mod workspace_presets;
 mod workspace_recent;
 
 use workspace_chrome::*;
+pub(crate) use workspace_deploy::UploadSession;
 use workspace_dialog::Kind;
 use workspace_geometry::{client_panes, restore_bounds, window_bounds, TOP_HEIGHT};
 use workspace_model::{Bounds, Layout, Mode, TabId};
@@ -59,6 +62,7 @@ const TAB_MOVE_TO: u16 = 4418;
 const PANE_STATUS_DETAIL: u16 = 4419;
 const TOGGLE_SIDE_PANEL: u16 = 4420;
 const RECENT_CHANGED: u32 = WM_APP + 226;
+const SETTINGS_SHORTCUT: u8 = VK_OEM_COMMA as u8;
 const MIN_WIDTH: i32 = 790;
 const MIN_HEIGHT: i32 = 530;
 const DEFAULT_WIDTH: i32 = 1340;
@@ -151,6 +155,21 @@ struct Tab {
     label: String,
 }
 
+impl Tab {
+    fn title(&self, tabs: &[Self]) -> String {
+        let mut duplicates = tabs
+            .iter()
+            .filter(|tab| tab.id != self.id && tab.label == self.label)
+            .peekable();
+        if duplicates.peek().is_none() {
+            return self.label.clone();
+        }
+        // Keep the display order for duplicates stable when the user reorders the tabs.
+        let number = 1 + duplicates.filter(|tab| tab.id < self.id).count();
+        format!("{} · {number}", self.label)
+    }
+}
+
 #[derive(Clone)]
 struct Desk {
     hwnd: HWND,
@@ -161,7 +180,6 @@ struct Desk {
     local: HWND,
     local_open: bool,
     recent: Option<workspace_recent::RecentUi>,
-    powershell: bool,
     closing: bool,
     layout: Layout,
     tabs: Vec<Tab>,
@@ -180,7 +198,6 @@ impl Desk {
             local: null_mut(),
             local_open: true,
             recent: None,
-            powershell: crate::services_preferences::local_powershell(),
             closing: false,
             layout: Layout::default(),
             tabs: Vec::new(),
@@ -192,6 +209,16 @@ impl Desk {
     fn active(&self) -> Option<&Tab> {
         let id = self.active_id()?;
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn terminal_window(&self) -> Option<HWND> {
+        if self.library_open {
+            None
+        } else if self.local_open {
+            Some(self.local)
+        } else {
+            self.active().map(|tab| tab.hwnd)
+        }
     }
 
     fn active_id(&self) -> Option<TabId> {
@@ -311,15 +338,27 @@ unsafe fn open_recent(hwnd: HWND, id: String, preset: bool) {
 
 pub unsafe fn broadcast_targets(pane: HWND) -> Option<Vec<HWND>> {
     let current = desk(GetAncestor(pane, GA_ROOT))?;
-    let mode = current.broadcast?;
-    current.tabs.iter().any(|tab| tab.hwnd == pane).then(|| {
-        current
-            .tabs
-            .into_iter()
-            .filter(|tab| !mode.excluded.contains(&tab.id) && crate::pane_is_connected(tab.hwnd))
+    (current.broadcast.is_some() && current.tabs.iter().any(|tab| tab.hwnd == pane)).then(|| {
+        workspace_broadcast::included(&current)
+            .filter(|tab| crate::pane_is_connected(tab.hwnd))
             .map(|tab| tab.hwnd)
             .collect()
     })
+}
+
+unsafe fn deploy_button(current: &Desk, chrome: Chrome) {
+    let reviewing = workspace_deploy::has_window(current.hwnd);
+    let available = reviewing
+        || workspace_broadcast::included(current).any(|tab| crate::pane_is_connected(tab.hwnd));
+    chrome.deployment(current.broadcast.is_some(), available, reviewing);
+}
+
+unsafe fn refresh_deploy_button(hwnd: HWND) {
+    if let Some(current) = desk(hwnd) {
+        if let Some(chrome) = current.chrome {
+            deploy_button(&current, chrome);
+        }
+    }
 }
 
 fn remember_sidebar(hwnd: HWND) {
@@ -442,7 +481,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
         let titles: Vec<_> = current
             .tabs
             .iter()
-            .map(|tab| format!("{} · {}", tab.label, tab.id))
+            .map(|tab| tab.title(&current.tabs))
             .collect();
         chrome.set_tabs(&titles, active_index);
     } else {
@@ -450,6 +489,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     }
     chrome.availability(current.active_id().is_some());
     chrome.broadcast(!current.tabs.is_empty(), current.broadcast.is_some());
+    deploy_button(&current, chrome);
     if IsIconic(hwnd) != 0 {
         return;
     }
@@ -462,9 +502,10 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     let recent_right = local_visible
         && !recent_left
         && current.recent.is_some()
+        && crate::services_preferences::settings(|value| value.show_recent)
         && terminal_width - recent_width
             >= crate::services_ui::from_dip(hwnd, workspace_recent::MIN_TERMINAL_WIDTH);
-    chrome.layout(width);
+    chrome.layout(width, current.broadcast.is_some());
     if let Some(recent) = current.recent.filter(|_| !recent_left && !recent_right) {
         ShowWindow(recent.panel, SW_HIDE);
     }
@@ -479,11 +520,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
                 right: panel_right,
                 bottom: body_height,
             });
-    chrome.shell(
-        current.powershell,
-        current.local_open && !current.library_open,
-    );
-    chrome.terminal_contrast(crate::terminal_contrast::enabled());
+    chrome.shell(current.local_open && !current.library_open);
     chrome.side_navigation(current.broadcast.is_none(), side_open.then_some(side_page));
     MoveWindow(
         chrome.status,
@@ -643,6 +680,27 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
             SetFocus(active.hwnd);
         }
     }
+}
+
+unsafe fn restore_terminal_focus(hwnd: HWND) -> bool {
+    if IsWindowEnabled(hwnd) == 0 {
+        return false;
+    }
+    let target = HUB.with(|hub| {
+        let hub = hub.borrow();
+        let current = hub
+            .windows
+            .iter()
+            .find(|desk| desk.hwnd == hwnd && !desk.closing)?;
+        current.terminal_window()
+    });
+    let Some(target) =
+        target.filter(|&target| IsWindowVisible(target) != 0 && IsWindowEnabled(target) != 0)
+    else {
+        return false;
+    };
+    SetFocus(target);
+    GetFocus() == target
 }
 
 unsafe fn select(hwnd: HWND, id: TabId, focus: bool) {
@@ -1000,9 +1058,10 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
         ShowWindow(hwnd, SW_SHOWNORMAL);
     }
     render(hwnd, true, true);
-    if let Some(desk) = desk(hwnd) {
-        crate::start_local_shell(local, desk.powershell, false);
-    }
+    crate::start_local_shell(
+        local,
+        crate::services_preferences::settings(|value| value.powershell),
+    );
     Ok(hwnd)
 }
 
@@ -1074,7 +1133,10 @@ unsafe fn request_close(hwnd: HWND) {
     });
     if connected == 0 {
         close_window(hwnd);
-    } else if confirm_ssh_close(hwnd, connected) && IsWindow(hwnd) != 0 {
+    } else if (!crate::services_preferences::settings(|value| value.confirm_close)
+        || confirm_ssh_close(hwnd, connected))
+        && IsWindow(hwnd) != 0
+    {
         if hwnd == main {
             close_window(hwnd);
         } else {
@@ -1112,25 +1174,21 @@ unsafe fn connect_from_library(hwnd: HWND, library: HWND) {
     }
 }
 
-unsafe fn show_local(hwnd: HWND, powershell: Option<bool>) -> Result<(), String> {
+unsafe fn show_local(hwnd: HWND) {
     if desk(hwnd).is_some_and(|desk| desk.broadcast.is_some()) {
         workspace_broadcast::toggle(hwnd);
     }
-    if let Some((pane, shell)) = edit_desk(hwnd, |desk| {
+    if let Some(pane) = edit_desk(hwnd, |desk| {
         desk.local_open = true;
         desk.library_open = false;
-        if let Some(value) = powershell {
-            desk.powershell = value;
-        }
-        (desk.local, desk.powershell)
+        desk.local
     }) {
         render(hwnd, true, false);
-        crate::start_local_shell(pane, shell, powershell.is_some());
-        if powershell.is_some() {
-            crate::services_preferences::save_local_powershell(shell)?;
-        }
+        crate::start_local_shell(
+            pane,
+            crate::services_preferences::settings(|value| value.powershell),
+        );
     }
-    Ok(())
 }
 
 unsafe fn switch_side_page(hwnd: HWND, page: SidePage, toggle: bool) {
@@ -1151,26 +1209,6 @@ unsafe fn switch_side_page(hwnd: HWND, page: SidePage, toggle: bool) {
     }
     remember_sidebar(hwnd);
     render(hwnd, false, false);
-}
-
-unsafe fn toggle_terminal_contrast() -> Result<(), String> {
-    let old = crate::terminal_contrast::enabled();
-    let result = crate::terminal_contrast::set_enabled(!old);
-    let current = crate::terminal_contrast::enabled();
-    let controls = HUB.with(|hub| {
-        hub.borrow()
-            .windows
-            .iter()
-            .filter_map(|desk| desk.chrome)
-            .collect::<Vec<_>>()
-    });
-    for chrome in controls {
-        chrome.terminal_contrast(current);
-    }
-    if result.is_ok() {
-        crate::redraw_terminal_colors();
-    }
-    result
 }
 
 unsafe fn detach_current(hwnd: HWND) -> Result<(), String> {
@@ -1243,6 +1281,11 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
                 {
                     update_status(&current, chrome);
                 }
+                if current.broadcast.is_some() {
+                    if let Some(chrome) = current.chrome {
+                        deploy_button(&current, chrome);
+                    }
+                }
             }
             Ok(())
         }
@@ -1291,14 +1334,13 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             render(hwnd, true, false);
             Ok(())
         }
-        CMD_LOCAL => show_local(hwnd, None),
+        CMD_LOCAL => {
+            show_local(hwnd);
+            Ok(())
+        }
         CMD_SIDE_RECENT => {
             switch_side_page(hwnd, SidePage::Recent, true);
             Ok(())
-        }
-        CMD_POWERSHELL => {
-            let powershell = desk(hwnd).is_some_and(|desk| !desk.powershell);
-            show_local(hwnd, Some(powershell))
         }
         CMD_SIDE_SESSIONS => {
             switch_side_page(hwnd, SidePage::Sessions, true);
@@ -1372,6 +1414,7 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             workspace_broadcast::toggle(hwnd);
             Ok(())
         }
+        CMD_DEPLOY => workspace_deploy::show(hwnd).map(|()| refresh_deploy_button(hwnd)),
         workspace_broadcast::EXCLUDE if code == BN_CLICKED as u16 => {
             workspace_broadcast::checkbox(hwnd, child);
             Ok(())
@@ -1380,19 +1423,29 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             workspace_actions::show(hwnd, Kind::Presets);
             Ok(())
         }
-        CMD_RECONNECT => match desk(hwnd).and_then(|desk| desk.active().cloned()) {
-            Some(tab) => crate::reconnect_pane(tab.hwnd, &tab.profile_id),
-            None => Ok(()),
-        },
         CMD_CLOSE_TAB => {
             if let Some(tab) = desk(hwnd).and_then(|desk| desk.active().cloned()) {
                 close_tab(hwnd, tab.id);
             }
             Ok(())
         }
-        CMD_TERMINAL_CONTRAST => toggle_terminal_contrast(),
-        CMD_TERMINAL_COLORS => {
-            crate::terminal_color_dialog::show(hwnd);
+        CMD_SETTINGS => {
+            let status = desk(hwnd)
+                .and_then(|desk| desk.terminal_window())
+                .and_then(crate::terminal_gpu_status);
+            if crate::settings_dialog::show(hwnd, status) {
+                let windows = HUB.with(|hub| {
+                    hub.borrow()
+                        .windows
+                        .iter()
+                        .map(|desk| desk.hwnd)
+                        .collect::<Vec<_>>()
+                });
+                for window in windows {
+                    render(window, false, false);
+                }
+            }
+            restore_terminal_focus(hwnd);
             Ok(())
         }
         TOGGLE_SIDE_PANEL => {
@@ -1438,6 +1491,8 @@ unsafe extern "system" fn wndproc(
             render(hwnd, false, false);
             return 0;
         }
+        // Default non-click activation would focus the workspace itself.
+        WM_ACTIVATE if wparam == WA_ACTIVE as usize && restore_terminal_focus(hwnd) => return 0,
         RECENT_CHANGED => {
             if let Some(recent) = desk(hwnd).and_then(|desk| desk.recent) {
                 recent.refresh();
@@ -1478,6 +1533,7 @@ unsafe extern "system" fn wndproc(
         WM_DESTROY => {
             workspace_drag::cancel(hwnd);
             workspace_dialog::close(hwnd);
+            workspace_deploy::close(hwnd);
             workspace_actions::discard(hwnd);
         }
         WM_NCDESTROY => {
@@ -1518,6 +1574,7 @@ unsafe fn shortcuts(msg: &MSG) -> bool {
         return true;
     }
     let id = match (shift, msg.wParam as u8) {
+        (false, SETTINGS_SHORTCUT) => CMD_SETTINGS,
         (true, b'D') => TAB_DETACH,
         (true, b'M') => TAB_DOCK,
         (true, b'N') => CMD_NEW,
@@ -1575,6 +1632,7 @@ pub unsafe fn run(preset: Option<&str>) -> Result<(), String> {
             return Ok(());
         }
         if workspace_dialog::translate(&msg)
+            || workspace_deploy::translate(&msg)
             || workspace_drag::translate(&msg)
             || shortcuts(&msg)
             || crate::library_ui::translate(&msg)
@@ -1585,5 +1643,34 @@ pub unsafe fn run(preset: Option<&str>) -> Result<(), String> {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+}
+
+#[cfg(test)]
+mod tab_title_tests {
+    use super::*;
+
+    #[test]
+    fn tab_numbers_only_distinguish_open_titles() {
+        let tab = |id, label: &str| Tab {
+            id,
+            hwnd: null_mut(),
+            profile_id: id.to_string(),
+            label: label.into(),
+        };
+        let first = tab(17, "server");
+        let second = tab(63, "server");
+        let other = tab(29, "backup");
+        assert_eq!(first.title(std::slice::from_ref(&first)), "server");
+        assert_eq!(second.title(std::slice::from_ref(&second)), "server");
+        let mut tabs = vec![first, other, second];
+        assert_eq!(tabs[0].title(&tabs), "server · 1");
+        assert_eq!(tabs[1].title(&tabs), "backup");
+        assert_eq!(tabs[2].title(&tabs), "server · 2");
+        tabs.swap(0, 2);
+        assert_eq!(tabs[0].title(&tabs), "server · 2");
+        assert_eq!(tabs[2].title(&tabs), "server · 1");
+        tabs.pop();
+        assert_eq!(tabs[0].title(&tabs), "server");
     }
 }

@@ -172,6 +172,34 @@ impl SessionServices {
             .then(|| path.to_owned())
     }
 
+    /// Resolve and check a proposed upload destination without listing its contents.
+    pub async fn upload_directory(&self, path: &str) -> Result<String, String> {
+        let _active = self.0.active.read().await;
+        let mut cancel = self.0.cancel.subscribe();
+        let resolve = async {
+            let sftp = self.sftp().await?;
+            let directory = sftp.canonicalize(path).await.map_err(|e| e.to_string())?;
+            let drive_path = matches!(directory.as_bytes(), [a, b':', b'/' | b'\\', ..] if a.is_ascii_alphabetic());
+            if (!directory.starts_with('/') && !drive_path)
+                || directory.len() > 4096
+                || directory.chars().any(char::is_control)
+            {
+                return Err("원격 폴더의 절대 경로를 확인할 수 없습니다.".into());
+            }
+            let attributes = sftp.metadata(&directory).await.map_err(|e| e.to_string())?;
+            if !attributes.is_dir() {
+                return Err("원격 경로가 폴더가 아닙니다.".into());
+            }
+            Ok(directory)
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancel(&mut cancel) => Err(CLOSED.into()),
+            result = tokio::time::timeout(SETUP_TIMEOUT, resolve) =>
+                result.map_err(|_| "원격 폴더 확인 시간이 초과됐습니다.".to_owned())?,
+        }
+    }
+
     pub async fn change(&self, path: &str, change: RemoteChange) -> Result<(), String> {
         let name = valid_change_path(path)?;
         let mut cancel = self.0.cancel.subscribe();
